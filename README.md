@@ -1,10 +1,31 @@
-# ish 1.0.0
+# ish
 
 Prompt, sugerencias por historial, resaltado y gestor opcional de plugins para Zsh. La integración se genera con el propio ejecutable. Las sugerencias funcionan localmente. El gestor de plugins utiliza Git para descargar las fuentes que elijas.
 
+ish reúne en una sola herramienta un prompt con información de Git y versiones de herramientas, sugerencias basadas en el historial, resaltado de comandos y carga opcional de plugins. Está escrito en Blood y se integra con el editor y el completado de Zsh.
+
+## Instalación rápida
+
+Necesitas Zsh, Git, `make` y Blood para compilar. El proyecto se ha comprobado en macOS con Apple Silicon, Zsh 5.9 y Blood 0.0.30.
+
+Desde el directorio del proyecto, compila e instala el ejecutable en `~/.local/bin`.
+
+```sh
+make
+make install
+```
+
+Asegúrate de que `~/.local/bin` esté en tu `PATH` y añade esta línea a tu `~/.zshrc`, después de inicializar mise, los alias y las funciones.
+
+```zsh
+eval "$(ish init zsh)"
+```
+
+Abre una terminal nueva y comprueba la instalación con `ish version` e `ish doctor`. Conserva tu configuración de `compinit` para seguir usando el completado con Tab.
+
 ## Inicio
 
-Entorno comprobado en macOS Apple Silicon con Zsh 5.9, Git y Blood 0.0.30. Para compilar desde el código fuente usa `make`. El binario del paquete ya está compilado. `make install` lo instala en `~/.local/bin` y admite `PREFIX` y `DESTDIR`. Desde un archivo de distribución puedes copiar el ejecutable a un directorio de tu PATH.
+`make install` admite `PREFIX` y `DESTDIR`. Desde un archivo de distribución puedes copiar el ejecutable a un directorio de tu PATH.
 
 Añade una sola inicialización a `~/.zshrc`, después de las funciones, los alias, los atajos y la activación de mise. Conserva `compinit` y tus opciones de completado. Para evitar que varios widgets compitan por la misma tecla, desactiva las otras integraciones de prompt, resaltado y sugerencias que estés sustituyendo.
 
@@ -101,3 +122,7 @@ También se admiten URL Git y `--rev`. Solo instala fuentes de confianza. Cada s
 ## Verificación y distribución
 
 `make test` realiza análisis, lint y pruebas nativas. `make integration` usa Python 3, Zsh, Git, sockets Unix y pseudoterminales con directorios temporales aislados. `make package` crea en `dist/` un archivo para el sistema y arquitectura actuales, junto con su suma SHA-256. No publica el archivo.
+
+## Licencia
+
+Distribuido bajo la [licencia MIT](LICENSE). Copyright © 2027 Iván Salazar.

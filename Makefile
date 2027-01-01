@@ -31,5 +31,5 @@ install: ish
 
 package: ish
 	mkdir -p dist
-	COPYFILE_DISABLE=1 tar -czf "$(ARCHIVE)" ish README.md
+	COPYFILE_DISABLE=1 tar -czf "$(ARCHIVE)" ish README.md LICENSE
 	cd dist && shasum -a 256 "$(notdir $(ARCHIVE))" > "$(notdir $(ARCHIVE)).sha256"
