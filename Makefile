@@ -4,6 +4,7 @@ VERSION := $(shell awk -F'"' '/version:/ {print $$2; exit}' package.blood)
 TARGET := $(shell uname -s)-$(shell uname -m)
 ARCHIVE := dist/ish-$(VERSION)-$(TARGET).tar.gz
 SOURCES := main.blood package.blood package.lock $(wildcard src/*.blood)
+SHA256 := $(shell if command -v sha256sum >/dev/null 2>&1; then echo "sha256sum"; else echo "shasum -a 256"; fi)
 
 .PHONY: all check test integration install package
 all: ish
@@ -32,4 +33,4 @@ install: ish
 package: ish
 	mkdir -p dist
 	COPYFILE_DISABLE=1 tar -czf "$(ARCHIVE)" ish README.md LICENSE
-	cd dist && shasum -a 256 "$(notdir $(ARCHIVE))" > "$(notdir $(ARCHIVE)).sha256"
+	cd dist && $(SHA256) "$(notdir $(ARCHIVE))" > "$(notdir $(ARCHIVE)).sha256"
