@@ -1,0 +1,87 @@
+namespace ish
+
+fn history_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: ish history clean [--apply] | forget --cwd ABSOLUTE_DIR [--apply] | search [TEXT] [--cwd DIR] [--global] [--limit N] [--fzf]")
+    2u8
+}
+
+fn search_history(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let cwd = env_or("PWD")
+    let global = false
+    let fzf = false
+    let query = ""
+    let limit = 5000u64
+    let i = 2u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--global" { global = true }
+        else if arg == "--fzf" { fzf = true }
+        else if arg == "--cwd" && i + 1u64 < args.len() {
+            i += 1u64
+            cwd = args[i].clone()
+            if cwd.len() == 0u64 || cwd.starts_with("--") { return history_usage() }
+        } else if arg == "--limit" && i + 1u64 < args.len() {
+            i += 1u64
+            limit = std.num.parse_u64(args[i]) ?? return history_usage()
+            if limit == 0u64 || limit > 50000u64 { return history_usage() }
+        } else if !arg.starts_with("--") && query.len() == 0u64 {
+            query = std.text.ascii_lower_str(arg)
+        } else { return history_usage() }
+        i += 1u64
+    }
+    let settings = effective_config()
+    let sc = settings.suggest
+    if !suggestions_active(sc) || !sc.persist || excluded_dir(sc, cwd) { return 0u8 }
+    let repos = RepoCache.new()
+    let root = repos.context(cwd, true)
+    let events = load_events_file(events_path())
+    let seen = Set.new<str>()
+    let excluded = Map.new<str, bool>()
+    let n = events.len()
+    let start = if n > sc.max_events { n - sc.max_events } else { 0u64 }
+    let output = ""
+    let j = n
+    while j > start && seen.len() < limit {
+        j -= 1u64
+        let event = events[j]
+        if seen.contains(event.1) || excluded_cached(mut excluded, sc, event.2) { continue }
+        if !global && repos.context(event.2, true) != root { continue }
+        if query.len() > 0u64 && !std.text.ascii_lower_str(event.1).contains(query) { continue }
+        let escaped = esc_field(event.1)
+        // Never pass terminal control sequences through to the picker or stdout.
+        let safe = for c in escaped.chars() {
+            let value: u32 = c
+            if value < 32u32 || (value >= 127u32 && value <= 159u32) { break false }
+        } else { true }
+        if !safe { continue }
+        let _ = seen.insert(event.1.clone())
+        if fzf { output.push("$escaped\t$escaped\n") }
+        else { output.push("$escaped\n") }
+    }
+    if say(output) { 0u8 } else { 1u8 }
+}
+
+fn cmd_history(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 { return history_usage() }
+    if args[1] == "search" { return search_history(args) }
+    let apply = args.contains("--apply")
+    let root = ""
+    if args[1] == "forget" {
+        if args.len() != (if apply { 5u64 } else { 4u64 }) || args[2] != "--cwd" ||
+            !args[3].starts_with("/") || !valid_dir_text(args[3]) || (apply && args[4] != "--apply") {
+            return history_usage()
+        }
+        root = std.path.normalize(args[3])
+    } else if args[1] != "clean" || args.len() != (if apply { 3u64 } else { 2u64 }) {
+        return history_usage()
+    }
+    let (removed, scrubbed) = history_cleanup(events_path(), !apply, root) ?? return fail_msg("cannot clean", events_path())
+    let dirs = if root.len() == 0u64 { Option.Some(0u64) } else { forget_dirs(root, apply) }
+    if apply && (std.sys.Fs.exists(socket_path()) ?? true) {
+        let reply = daemon_rpc(socket_path(), "RELOAD", 10000u64) ?? "ERR"
+        if reply != "OK" { return fail_msg("reload failed", "restart the daemon") }
+    }
+    let count = dirs ?? return fail_msg("history", "directory cleanup failed, check the data directory and retry")
+    let _ = say("preview=${!apply} removed=$removed sanitized=$scrubbed directories=$count\n")
+    0u8
+}

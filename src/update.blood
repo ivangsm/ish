@@ -31,15 +31,18 @@ pub fn version_newer(a: SemVer, b: SemVer) -> bool {
 }
 
 pub fn extract_tag(json: str) -> Option<str> {
-    let key = "\"tag_name\""
-    let idx = json.find(key) ?? return Option.None
-    let rest = json[idx + key.len()..]
-    let colon = rest.find(":") ?? return Option.None
-    let after = rest[colon + 1u64..]
-    let q1 = after.find("\"") ?? return Option.None
-    let valpart = after[q1 + 1u64..]
-    let q2 = valpart.find("\"") ?? return Option.None
-    Option.Some(valpart[0..q2].clone())
+    let root = try { std.json.decode<std.json.Value>(json)? } catch { std.json.Bad { .. } => return Option.None }
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "tag_name" {
+                return match values[i] {
+                    .Str { value } => Option.Some(value.clone()),
+                    _ => Option.None,
+                }
+            }
+        }
+    }
+    Option.None
 }
 
 pub fn parse_checksum(text: str) -> Option<str> {
@@ -122,15 +125,22 @@ fn fetch_text(url: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std
         cmd.stdout = .Capture
         cmd.stderr = .Capture
         std.sys.arg(mut cmd, "-fsSL")
+        std.sys.arg(mut cmd, "--max-time")
+        std.sys.arg(mut cmd, "30")
         std.sys.arg(mut cmd, url)
         let out = run_ok(cmd) ?? return Option.None
         return Option.Some(out.stdout.clone())
     }
     if std.sys.which("wget", .BinaryOnly).is_some() {
         let cmd = std.sys.command("wget")
+        cmd.timeout_ns = 31_000_000_000u64
         cmd.stdout = .Capture
         cmd.stderr = .Capture
-        std.sys.arg(mut cmd, "-qO-")
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "-T")
+        std.sys.arg(mut cmd, "30")
+        std.sys.arg(mut cmd, "-O")
+        std.sys.arg(mut cmd, "-")
         std.sys.arg(mut cmd, url)
         let out = run_ok(cmd) ?? return Option.None
         return Option.Some(out.stdout.clone())
@@ -144,6 +154,8 @@ fn download_file(url: str, dest: str) -> bool needs { std.sys.Process, std.sys.E
         cmd.stdout = .Null
         cmd.stderr = .Capture
         std.sys.arg(mut cmd, "-fsSL")
+        std.sys.arg(mut cmd, "--max-time")
+        std.sys.arg(mut cmd, "30")
         std.sys.arg(mut cmd, "-o")
         std.sys.arg(mut cmd, dest)
         std.sys.arg(mut cmd, url)
@@ -151,9 +163,12 @@ fn download_file(url: str, dest: str) -> bool needs { std.sys.Process, std.sys.E
     }
     if std.sys.which("wget", .BinaryOnly).is_some() {
         let cmd = std.sys.command("wget")
+        cmd.timeout_ns = 31_000_000_000u64
         cmd.stdout = .Null
         cmd.stderr = .Capture
         std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "-T")
+        std.sys.arg(mut cmd, "30")
         std.sys.arg(mut cmd, "-O")
         std.sys.arg(mut cmd, dest)
         std.sys.arg(mut cmd, url)
@@ -179,8 +194,67 @@ fn candidate_version_matches(path: str, version: str) -> bool needs { std.sys.Pr
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     std.sys.arg(mut cmd, "version")
+    cmd.timeout_ns = 10_000_000_000u64
     let out = run_ok(cmd) ?? return false
     out.stdout.trim() == "ish $version"
+}
+
+fn regular_executable(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == .File && (st.mode & 73u16) != 0u16
+}
+
+fn valid_backup_name(name: str) -> bool {
+    let prefix = ".ish.previous."
+    if !name.starts_with(prefix) { return false }
+    let suffix = name[prefix.len()..]
+    let dash = suffix.find("-") ?? return false
+    if dash == 0u64 || dash + 1u64 >= suffix.len() || suffix[dash + 1u64..].contains("-") { return false }
+    let left: [u8] = suffix[0..dash]
+    let right: [u8] = suffix[dash + 1u64..]
+    for b in left { if b < '0' || b > '9' { return false } }
+    for b in right { if b < '0' || b > '9' { return false } }
+    true
+}
+
+// Carry the installed access bits across both upgrade and rollback. Backups stay private.
+fn inherit_access(exe: str, staged: str) -> bool needs { std.sys.Host } {
+    let st = std.sys.Fs.stat(exe) ?? return false
+    let mode = st.mode & 511u16
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "${mode / 64u16}${(mode / 8u16) % 8u16}${mode % 8u16}")
+    std.sys.arg(mut chmod, staged)
+    run_ok(chmod).is_some()
+}
+
+fn rollback_update(exe: str, dir: str) -> u8 needs { std.sys.Host } {
+    let guard = try { std.sys.Fs.lock_path_within("$dir/.ish-update.lock", std.time.millis(0i64))? } catch { std.sys.IoError { .. } => return fail_msg("update", "another update operation is in progress") }
+    defer std.sys.Fs.Lock.release(move guard)
+    let meta = "$dir/.ish.previous.meta"
+    let info = try { std.sys.Fs.read_text(meta)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return fail_msg("update", "rollback metadata is missing or unreadable") }
+    let fields = info.lines()
+    if fields.len() != 3u64 { return fail_msg("update", "rollback metadata is corrupt") }
+    let backup_name = fields[1].clone()
+    if !valid_backup_name(backup_name) { return fail_msg("update", "rollback metadata is corrupt") }
+    let backup = "$dir/$backup_name"
+    if !regular_executable(backup) { return fail_msg("update", "rollback binary is missing or not executable") }
+    let bytes = try { std.sys.Fs.read(backup)? } catch { std.sys.IoError { .. } => return fail_msg("update", "cannot read rollback binary") }
+    if sha256_hex(bytes) != fields[2] { return fail_msg("update", "rollback binary integrity check failed") }
+    let version = fields[0].clone()
+    if parse_version(version).is_none() || !candidate_version_matches(backup, version) {
+        return fail_msg("update", "rollback binary failed version check")
+    }
+    let staging = "$dir/.ish-rollback-${std.sys.Process.pid()}-${std.time.wall_ns()}"
+    let copied = try { std.sys.Fs.write(staging, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !copied { return fail_msg("update", "cannot stage rollback binary") }
+    defer { let _ = try { std.sys.Fs.remove(staging)?; true } catch { std.sys.IoError { .. } => false } }
+    if !inherit_access(exe, staging) { return fail_msg("update", "cannot restore executable permissions") }
+    let replaced = try { std.sys.Fs.rename(staging, exe)?; true } catch { std.sys.IoError { .. } => false }
+    if !replaced { return fail_msg("update", "cannot restore rollback binary") }
+    let sock = socket_path()
+    if daemon_ping(sock) { let _ = daemon_rpc(sock, "STOP") }
+    let _ = say("rolled back to $version\n")
+    0u8
 }
 
 fn cleanup_dir(path: str) needs { std.sys.Fs } {
@@ -188,17 +262,25 @@ fn cleanup_dir(path: str) needs { std.sys.Fs } {
 }
 
 fn usage_update() -> u8 needs { std.sys.Stdio } {
-    let _ = say("ish: usage: ish update [--check] [--version X] [--force]\n")
+    let _ = say("ish: usage: ish update [--check] [--version X] [--force] | --rollback\n")
     2u8
 }
 
 pub fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let check_only = false
     let force = false
-    let requested = ""
+    let requested: Option<str> = Option.None
+    let rollback = false
+    let seen_version = false
     let i = 1u64
     while i < args.len() {
         let a = args[i].clone()
+        if a == "--rollback" {
+            if rollback { return usage_update() }
+            rollback = true
+            i = i + 1u64
+            continue
+        }
         if a == "--check" {
             check_only = true
             i = i + 1u64
@@ -210,26 +292,37 @@ pub fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Host } {
             continue
         }
         if a == "--version" {
-            if i + 1u64 >= args.len() { return usage_update() }
-            requested = args[i + 1u64].clone()
+            if seen_version || i + 1u64 >= args.len() { return usage_update() }
+            let value = args[i + 1u64].clone()
+            if value.len() == 0u64 { return fail_msg("update", "version cannot be empty") }
+            requested = Option.Some(value)
+            seen_version = true
             i = i + 2u64
             continue
         }
-        if a.starts_with("--version=") && a.len() > 10u64 {
-            requested = a[10u64..].clone()
+        if a.starts_with("--version=") {
+            if seen_version { return usage_update() }
+            if a.len() == 10u64 { return fail_msg("update", "version cannot be empty") }
+            requested = Option.Some(a[10u64..].clone())
+            seen_version = true
             i = i + 1u64
             continue
         }
         return usage_update()
     }
-    if check_only && requested.len() > 0u64 { return usage_update() }
+    if check_only && requested.is_some() { return usage_update() }
+    if rollback && (check_only || requested.is_some() || force) { return usage_update() }
+    let raw_exe = std.sys.Process.self_path() ?? return fail_msg("update", "cannot locate executable")
+    let exe = std.sys.Fs.resolve(raw_exe) ?? raw_exe.clone()
+    let dir = std.path.parent(exe) ?? "."
+    if rollback { return rollback_update(exe, dir) }
     if !downloader_available() { return fail_msg("update", "curl or wget is required") }
     let target = platform_target() ?? return fail_msg("update", "unsupported platform")
     let current = parse_version(VERSION) ?? return fail_msg("update", "invalid built-in version")
 
     let desired_tag = ""
-    if requested.len() > 0u64 {
-        let req = parse_version(requested) ?? return fail_msg("update", "invalid version '$requested' (expected X.Y.Z)")
+    if requested is .Some(req_text) {
+        let req = parse_version(req_text) ?? return fail_msg("update", "invalid version '$req_text' (expected X.Y.Z)")
         desired_tag = "v${format_version(req)}"
     } else {
         let api = env_or("ISH_RELEASES_API", UPDATE_API_URL)
@@ -248,7 +341,7 @@ pub fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         return 0u8
     }
-    if requested.len() == 0u64 {
+    if requested.is_none() {
         if !force && !version_newer(desired, current) {
             let _ = say("up to date: $current_version\n")
             return 0u8
@@ -262,9 +355,9 @@ pub fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let asset = "ish-${version}-${target}.tar.gz"
     let url = "$base/v${version}/$asset"
     let sha_url = "$url.sha256"
-    let raw_exe = std.sys.Process.self_path() ?? return fail_msg("update", "cannot locate executable")
-    let exe = std.sys.Fs.resolve(raw_exe) ?? raw_exe.clone()
-    let dir = std.path.parent(exe) ?? "."
+    if !regular_executable(exe) { return fail_msg("update", "current executable is not a regular executable file") }
+    let guard = try { std.sys.Fs.lock_path_within("$dir/.ish-update.lock", std.time.millis(0i64))? } catch { std.sys.IoError { .. } => return fail_msg("update", "another update operation is in progress") }
+    defer std.sys.Fs.Lock.release(move guard)
     let staging = "$dir/.ish-update-${std.sys.Process.pid()}-${std.time.wall_ns()}"
     let made = try { std.sys.Fs.create_dir_mode(staging, 448u32)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return fail_msg("update", "cannot create staging directory in $dir") }
@@ -279,11 +372,45 @@ pub fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if !unpack_made { return fail_msg("update", "cannot prepare extraction directory") }
     if !extract_archive(archive, unpack) { return fail_msg("update", "cannot extract $asset") }
     let candidate = "$unpack/ish"
-    if !candidate_version_matches(candidate, version) {
-        return fail_msg("update", "downloaded binary failed version check")
+    if !regular_executable(candidate) || !candidate_version_matches(candidate, version) {
+        return fail_msg("update", "downloaded binary failed executable or version check")
+    }
+    if !inherit_access(exe, candidate) { return fail_msg("update", "cannot preserve executable permissions") }
+    let current_bytes = try { std.sys.Fs.read(exe)? } catch { std.sys.IoError { .. } => return fail_msg("update", "cannot read current executable for rollback") }
+    let backup_stage = "$staging/previous"
+    let saved = try { std.sys.Fs.write(backup_stage, current_bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !saved { return fail_msg("update", "cannot prepare rollback binary") }
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "700")
+    std.sys.arg(mut chmod_cmd, backup_stage)
+    if run_ok(chmod_cmd).is_none() { return fail_msg("update", "cannot make rollback executable") }
+    let current_hash = sha256_hex(current_bytes)
+    let backup_name = ".ish.previous.${std.sys.Process.pid()}-${std.time.wall_ns()}"
+    let backup = "$dir/$backup_name"
+    let backup_meta = "$dir/.ish.previous.meta"
+    let old_meta = std.sys.Fs.read_text(backup_meta) ?? ""
+    let backup_moved = try { std.sys.Fs.rename(backup_stage, backup)?; true } catch { std.sys.IoError { .. } => false }
+    if !backup_moved { return fail_msg("update", "cannot save rollback binary") }
+    let metadata = "$current_version\n$backup_name\n$current_hash\n"
+    let metadata_moved = try { std.sys.Fs.write_atomic(backup_meta, std.bytes.of_str(metadata))?; true } catch { std.sys.IoError { .. } => false }
+    if !metadata_moved {
+        let _ = try { std.sys.Fs.remove(backup)?; true } catch { std.sys.IoError { .. } => false }
+        return fail_msg("update", "cannot save rollback metadata")
     }
     let renamed = try { std.sys.Fs.rename(candidate, exe)?; true } catch { std.sys.IoError { .. } => false }
-    if !renamed { return fail_msg("update", "cannot replace $exe") }
+    if !renamed {
+        let restored = if old_meta.len() > 0u64 {
+            try { std.sys.Fs.write_atomic(backup_meta, std.bytes.of_str(old_meta))?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            try { std.sys.Fs.remove(backup_meta)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if restored { let _ = try { std.sys.Fs.remove(backup)?; true } catch { std.sys.IoError { .. } => false } }
+        return fail_msg("update", if restored { "cannot replace $exe; prior rollback backup was preserved" } else { "cannot replace $exe; rollback metadata restoration failed" })
+    }
+    let old_fields = old_meta.lines()
+    if old_fields.len() == 3u64 && valid_backup_name(old_fields[1]) {
+        let _ = try { std.sys.Fs.remove("$dir/${old_fields[1]}")?; true } catch { std.sys.IoError { .. } => false }
+    }
     let sock = socket_path()
     if daemon_ping(sock) { let _ = daemon_rpc(sock, "STOP") }
     if version == current_version {
@@ -316,7 +443,9 @@ test "extract release tag" {
     let json = "{\n  \"url\": \"x\",\n  \"tag_name\": \"v1.2.3\",\n  \"name\": \"ish 1.2.3\"\n}\n"
     assert extract_tag(json) == Option.Some("v1.2.3")
     assert extract_tag("{\"tag_name\": 1}").is_none()
+    assert extract_tag("{\"nested\":{\"tag_name\":\"v9.9.9\"}}") == Option.None
     assert extract_tag("{}").is_none()
+    assert extract_tag("not json").is_none()
 }
 
 test "verify sha256 checksums" {

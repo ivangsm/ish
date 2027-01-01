@@ -117,7 +117,7 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
     if kind == "RELOAD" { return if state.valid { "OK\n" } else { "ERR invalid config, history disabled\n" } }
     if kind == "INFO" {
         let sc = state.config.suggest
-        return "version=$VERSION valid=${state.valid} suggest=${suggestions_active(sc)} persist=${sc.persist && suggestions_active(sc)} highlight=${state.config.highlight.enabled} commands=${state.model.size()} dropped_replies=${state.dropped_replies}\n"
+        return "version=$VERSION protocol=2 valid=${state.valid} suggest=${suggestions_active(sc)} persist=${sc.persist && suggestions_active(sc)} highlight=${state.config.highlight.enabled} commands=${state.model.size()} dropped_replies=${state.dropped_replies}\n"
     }
     if kind == "S" {
         let seq = if parts.len() > 1u64 { parts[1].clone() } else { "0" }
@@ -129,7 +129,7 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         let cwd = unesc_field(parts[4])
         let now = now_secs()
         let text_out = ""
-        if suggestions_active(state.config.suggest) {
+        if suggestions_active(state.config.suggest) && !excluded_dir(state.config.suggest, cwd) {
             let root = state.repos.context(cwd, state.config.suggest.repository)
             let sugg = state.model.suggest(prefix, prev, root, now, state.config.suggest.decay_days)
             text_out = match sugg {
@@ -148,9 +148,10 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         let prev = if kind == "Z" { state.contexts.get(parts[3]) ?? "" } else { unesc_field(parts[3]) }
         let cwd = unesc_field(parts[4])
         let now = now_secs()
-        let sugg_text = if suggestions_active(state.config.suggest) {
+        let sugg_text = if suggestions_active(state.config.suggest) && !excluded_dir(state.config.suggest, cwd) {
             let root = state.repos.context(cwd, state.config.suggest.repository)
-            match state.model.suggest(text, prev, root, now, state.config.suggest.decay_days) {
+            let choice = if kind == "Z" && parts.len() >= 6u64 { std.num.parse_i64(parts[5]) ?? 0i64 } else { 0i64 }
+            match state.model.suggest(text, prev, root, now, state.config.suggest.decay_days, choice) {
                 .Some(s) => s,
                 .None => "",
             }
@@ -189,7 +190,7 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         let prev = if kind == "RZ" { state.contexts.remove(parts[1]) ?? "" } else { unesc_field(parts[1]) }
         let cmd = unesc_field(parts[2])
         let cwd = unesc_field(parts[3])
-        if history_private(cmd) || cmd.len() > MAX_COMMAND_BYTES { return "OK\n" }
+        if excluded_dir(state.config.suggest, cwd) || history_private(cmd) || cmd.len() > MAX_COMMAND_BYTES { return "OK\n" }
         let now = now_secs()
         let event = HistoryEvent { prev, cmd, cwd, ts: now }
         if state.config.suggest.persist {
@@ -279,11 +280,11 @@ pub fn daemon_run(socket: str) -> u8 needs { std.sys.Host } {
     0u8
 }
 
-pub fn daemon_rpc(socket: str, request: str) -> Option<str> needs { std.sys.Host } {
+pub fn daemon_rpc(socket: str, request: str, timeout_ms: u64 = 2000u64) -> Option<str> needs { std.sys.Host } {
     let fd = std.sys.Unix.connect(socket) ?? return Option.None
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, "$request\n") ?? return Option.None
-    let timeout = if request == "P" { 100u64 } else { 2000u64 }
+    let timeout = if request == "P" { 100u64 } else { timeout_ms }
     if !wait_readable(fd, timeout) { return Option.None }
     read_request_line(fd, 32768u64)
 }
@@ -291,4 +292,29 @@ pub fn daemon_rpc(socket: str, request: str) -> Option<str> needs { std.sys.Host
 pub fn daemon_ping(socket: str) -> bool needs { std.sys.Host } {
     let reply = daemon_rpc(socket, "P") ?? return false
     reply == "PONG"
+}
+
+pub fn daemon_compatible(info: str) -> bool {
+    info.starts_with("version=") && info.split(" ").contains("protocol=2")
+}
+
+// Only replace a known legacy daemon. A slow or unknown peer must not be killed.
+// The startup lock in daemon_run elects one replacement among concurrent tabs.
+pub fn daemon_ready(socket: str) -> bool needs { std.sys.Host } {
+    let info = daemon_rpc(socket, "INFO", 100u64) ?? return false
+    if daemon_compatible(info) { return true }
+    if !info.starts_with("version=1.0.") && !info.starts_with("version=1.1.") {
+        std.sys.Stdio.eprintln("ish: incompatible daemon, run ish doctor and restart the old daemon")
+        return false
+    }
+    let guard = std.sys.Fs.lock_path_within("$socket.migrate", std.time.millis(250i64)) ?? return false
+    defer std.sys.Fs.Lock.release(move guard)
+    let current = daemon_rpc(socket, "INFO") ?? return false
+    if info.split(" ")[0] != current.split(" ")[0] || daemon_compatible(current) { return daemon_compatible(current) }
+    if (daemon_rpc(socket, "STOP") ?? "") != "OK" { return false }
+    for _ in 0..50u64 {
+        if !(std.sys.Fs.exists(socket) ?? true) { break }
+        std.time.sleep(std.time.millis(5i64))
+    }
+    false
 }

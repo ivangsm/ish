@@ -61,7 +61,14 @@ with tempfile.TemporaryDirectory(prefix='ish-install-') as tmp:
         api.write_text(json.dumps({'tag_name': f'v{version}'}))
 
         def env_for(home, **extra):
-            env = dict(os.environ, HOME=str(home),
+            env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'TMPDIR')
+                   if key in os.environ}
+            env.update(HOME=str(home),
+                       XDG_CONFIG_HOME=str(home / 'xdg-config'),
+                       XDG_DATA_HOME=str(home / 'xdg-data'),
+                       XDG_CACHE_HOME=str(home / 'xdg-cache'),
+                       XDG_RUNTIME_DIR=str(home / 'xdg-runtime'),
+                       ISH_SOCKET=str(home / 'ish-test.sock'),
                        ISH_RELEASES_API=f'{base}/api/latest',
                        ISH_DOWNLOAD_BASE=f'{base}/releases')
             env.update(extra)
@@ -103,7 +110,75 @@ with tempfile.TemporaryDirectory(prefix='ish-install-') as tmp:
         assert proc.returncode == 0, (proc.stdout, proc.stderr)
         assert sp.check_output([str(custom / 'ish'), 'version'], text=True).strip() == f'ish {version}'
 
+        # A symlink to a regular destination file is replaced as a file, not mislabeled as a directory.
+        home = Path(tmp) / 'file-symlink-dest'
+        home.mkdir()
+        custom = home / 'bin'
+        custom.mkdir()
+        target_file = custom / 'target-file'
+        target_file.write_text('old target')
+        (custom / 'ish').symlink_to(target_file)
+        proc = install(home, ISH_INSTALL_DIR=str(custom), ISH_VERSION=version)
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        assert not (custom / 'ish').is_symlink()
+        assert sp.check_output([str(custom / 'ish'), 'version'], text=True).strip() == f'ish {version}'
+
+        # A destination named ish that is a directory, including a symlink to one, is rejected intact.
+        for name, symlink in (('directory-dest', False), ('symlink-dest', True)):
+            home = Path(tmp) / name
+            home.mkdir()
+            custom = home / 'bin'
+            custom.mkdir()
+            target_dir = custom / 'real-ish-dir'
+            target_dir.mkdir()
+            marker = target_dir / 'keep'
+            marker.write_text('preserve')
+            if symlink:
+                (custom / 'ish').symlink_to(target_dir, target_is_directory=True)
+            else:
+                (custom / 'ish').mkdir()
+            proc = install(home, ISH_INSTALL_DIR=str(custom), ISH_VERSION=version)
+            assert proc.returncode != 0 and 'destination is a directory' in proc.stderr, (proc.stdout, proc.stderr)
+            assert marker.read_text() == 'preserve'
+            assert not list(custom.glob('.ish-install.*'))
+
+        # The Makefile install target also refuses a directory at bin/ish.
+        make_home = Path(tmp) / 'make-install'
+        destination = make_home / 'root'
+        make_target = destination / 'prefix' / 'bin' / 'ish'
+        make_target.mkdir(parents=True)
+        marker = make_target / 'keep'
+        marker.write_text('preserve')
+        proc = sp.run(['make', '-o', 'ish', '-f', str(Path(install_sh).parent / 'Makefile'), 'install',
+                       f'DESTDIR={destination}', 'PREFIX=/prefix'],
+                      cwd=Path(install_sh).parent, env=env_for(make_home),
+                      text=True, capture_output=True, timeout=60)
+        assert proc.returncode != 0 and 'destination is a directory' in proc.stderr, (proc.stdout, proc.stderr)
+        assert marker.read_text() == 'preserve'
+
+        # A symlink archive entry is rejected before it can be probed as a candidate executable.
+        home = Path(tmp) / 'symlink-archive'
+        home.mkdir()
+        with tarfile.open(archive, 'w:gz') as tf:
+            info = tarfile.TarInfo('ish')
+            info.type = tarfile.SYMTYPE
+            info.linkname = 'missing-target'
+            tf.addfile(info)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        checksum.write_text(f'{digest}  {name}\n')
+        proc = install(home)
+        assert proc.returncode != 0 and 'archive ish is not a regular file' in proc.stderr, (proc.stdout, proc.stderr)
+        assert not (home / '.local' / 'bin' / 'ish').exists()
+        assert not list((home / '.local' / 'bin').glob('.ish-install.*'))
+
         # Checksum mismatch fails without installing.
+        with tarfile.open(archive, 'w:gz') as tf:
+            data = Path(binary).read_bytes()
+            info = tarfile.TarInfo('ish')
+            info.size = len(data)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(data))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         home = Path(tmp) / 'badsum'
         home.mkdir()
         checksum.write_text('0' * 64 + '  ' + name + '\n')

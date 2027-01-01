@@ -38,6 +38,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install fzf 0.77.0 for real ZLE integration
+        if: matrix.arch == 'x86_64'
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p bin
+          curl -fsSL --retry 3 -o fzf.tar.gz https://github.com/junegunn/fzf/releases/download/v0.77.0/fzf-0.77.0-linux_amd64.tar.gz
+          echo '20d43040c0e5f188a0c7b24590dd77b7a8ad511dadd37407312ecbdeb7a28831  fzf.tar.gz' | sha256sum -c -
+          tar -xzf fzf.tar.gz -C bin fzf
+          "$RUNNER_TEMP/bin/fzf" --version
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Test glibc build
         run: |
           test "$(blood --version | awk '{print $2}')" = "$BLOOD_VERSION"

@@ -1,0 +1,125 @@
+namespace ish
+
+pub fn zsh_widgets() -> str {
+    r#"
+# --print-query plus --expect returns a query, a key and a selection.
+# An expected key may be pressed with no matching row. Keep empty fields.
+_ish_fzf_decode() {
+  reply=("${(@f)1}")
+  (( ${#reply} == 3 || ${#reply} == 2 )) || return 1
+  [[ ${reply[3]-} != *[[:cntrl:]]* ]] || return 1
+  case "${2}:${reply[2]}" in
+    dirs:ctrl-h|history:ctrl-r) return 0 ;;
+    dirs:alt-enter|dirs:|history:) [[ -n ${reply[3]-} ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+_ish_fzf_dir() {
+  (( $+commands[fzf] )) || { zle -M 'ish: fzf is required for complete.fzf'; return 1; }
+  local hidden=0 raw query key selected quoted prefix cmd rest fzf_status
+  local -a dir_args fzf_args reply
+  while true; do
+    dir_args=(dirs --cwd "$PWD" --fzf)
+    _ish_is_private && dir_args+=(--local)
+    (( hidden )) && dir_args+=(--hidden)
+    fzf_args=(--ansi --height=65% --layout=reverse --border --border-label=' ish dirs ' --input-label=' search ' --scheme=path --delimiter=$'\t' --nth=1 --with-nth=2 --accept-nth=3 --prompt='› ' --pointer='▸' --marker='✓' --info=inline-right --header='Enter: cd · Alt+Enter: insert · Ctrl+H: hidden · Ctrl+U: clear · Esc: cancel' --expect=ctrl-h,alt-enter --print-query --query=${query} --no-multi --color=prompt:cyan,pointer:cyan,marker:green,header:gray,border:gray,label:cyan,info:gray,hl:cyan,hl+:yellow)
+    raw=$("$__ISH_BIN" "${dir_args[@]}" 2>/dev/null | FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= command fzf "${fzf_args[@]}")
+    fzf_status=$?
+    (( fzf_status <= 1 )) || { zle reset-prompt; return 0; }
+    [[ -n $raw ]] || { zle reset-prompt; return 0; }
+    if ! _ish_fzf_decode "$raw" dirs; then
+      (( fzf_status == 1 )) && { zle reset-prompt; return 0; }
+      zle -M 'ish: invalid fzf response'; return 1
+    fi
+    query=$reply[1]; key=$reply[2]; selected=${reply[3]-}
+    if [[ $key == ctrl-h ]]; then hidden=$(( ! hidden )); continue; fi
+    [[ $fzf_status == 0 && $selected == /* && -d $selected ]] || { zle reset-prompt; return 0; }
+    quoted=${(q)selected}
+    if [[ $key == alt-enter ]]; then
+      LBUFFER+="$quoted"; zle reset-prompt; return 0
+    fi
+    if [[ $BUFFER =~ '^[[:blank:]]*$' ]] && (( CURSOR == ${#BUFFER} )); then
+      BUFFER="${BUFFER}cd $quoted"; CURSOR=${#BUFFER}; zle accept-line; return 0
+    fi
+    if [[ $BUFFER =~ '^([[:blank:]]*)(cd|pushd)([[:blank:]]+([^[:space:];|&<>]+))?[[:blank:]]*$' ]] && (( CURSOR == ${#BUFFER} )); then
+      prefix=${match[1]}; cmd=${match[2]}
+      local arg=${match[4]-}
+      [[ -z $arg || ( $arg =~ '^[[:alnum:]_./~+-]+$' && $arg != -* ) ]] || { LBUFFER+="$quoted"; zle reset-prompt; return 0; }
+      BUFFER="${prefix}${cmd} ${quoted}"; CURSOR=${#BUFFER}; zle accept-line; return 0
+    fi
+    # Keep the rest of an edited command intact; replace only the simple path word under the cursor.
+    if [[ $BUFFER =~ '^([[:space:]]*(cd|pushd)[[:space:]]+)([^[:space:];|&<>]*)' ]]; then
+      prefix=${match[1]}; local path_start=$(( ${#prefix} + 1 )) path_end=$(( ${#prefix} + ${#match[3]} ))
+      if (( CURSOR >= path_start - 1 && CURSOR <= path_end )) && [[ ${match[3]} =~ '^[[:alnum:]_./~+]*$' ]]; then
+        rest="${BUFFER[path_end+1,-1]}"
+        BUFFER="${BUFFER[1,path_start-1]}${quoted}${rest}"; CURSOR=$(( path_start - 1 + ${#quoted} )); zle reset-prompt; return 0
+      fi
+    fi
+    LBUFFER+="$quoted"; zle reset-prompt; return 0
+  done
+}
+
+_ish_jump() {
+  local -a args candidates
+  args=(dirs --cwd "$PWD")
+  _ish_is_private && args+=(--local)
+  local paths
+  paths=$("$__ISH_BIN" "${args[@]}" -- "$@") || return 1
+  [[ -n $paths ]] || { print -u2 'ish: no matching directory'; return 1; }
+  candidates=("${(@f)paths}")
+  if (( $# && ${#candidates} == 1 )); then builtin cd -- "${candidates[1]}"; return
+  fi
+  # An exact basename outranks partial matches. Two projects with the same
+  # name still require a choice.
+  local needle="$*" candidate
+  local -a exact
+  for candidate in "${candidates[@]}"; do
+    [[ ${candidate:t:l} == "${needle:l}" ]] && exact+=("$candidate")
+  done
+  if (( ${#exact} == 1 )); then builtin cd -- "$exact[1]"; return; fi
+  if (( _ISH_COMPLETE && $+commands[fzf] )); then
+    local selected
+    selected=$(printf '%s\n' "${candidates[@]}" | FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= command fzf --no-multi --height=65% --layout=reverse --border --prompt='› ')
+    [[ -n $selected && $selected != *$'\n'* && $selected != *$'\t'* && $selected != *$'\r'* && -d $selected ]] || return 0
+    builtin cd -- "$selected"
+  else
+    printf '%s\n' "${candidates[@]}"
+    return 1
+  fi
+}
+
+_ish_fzf_history() {
+  (( $+commands[fzf] )) || { zle -M 'ish: fzf is required for history search'; return 1; }
+  if _ish_is_private || [[ $BUFFER == [' '$'\t']* ]]; then
+    zle -M 'ish: history search is unavailable for private input'
+    return 0
+  fi
+  local raw row key query=$BUFFER global=0 fzf_status REPLY scope
+  local -a args reply fzf_args
+  while true; do
+    args=(history search --cwd "$PWD")
+    scope=project
+    if (( global )); then args+=(--global); scope=global; fi
+    args+=(--fzf)
+    fzf_args=(--ansi --no-multi --delimiter=$'\t' --with-nth=1 --accept-nth=2 --expect=ctrl-r --print-query --query="$query" --height=65% --layout=reverse --border --prompt="$scope › " --header='Ctrl+R: project/global · Enter: insert · Esc: cancel' )
+    raw=$("$__ISH_BIN" "${args[@]}" 2>/dev/null | FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= command fzf "${fzf_args[@]}")
+    fzf_status=$?
+    (( fzf_status <= 1 )) || return 0
+    [[ -n $raw ]] || return 0
+    if ! _ish_fzf_decode "$raw" history; then
+      (( fzf_status == 1 )) && return 0
+      zle -M 'ish: invalid fzf response'; return 1
+    fi
+    query=$reply[1]; key=$reply[2]; row=${reply[3]-}
+    if [[ $key == ctrl-r ]]; then
+      global=$(( ! global )); continue
+    fi
+    [[ $fzf_status == 0 && -n $row ]] || return 0
+    _ish_unescape "$row"
+    BUFFER=$REPLY; CURSOR=${#BUFFER}; zle reset-prompt
+    return 0
+  done
+}
+"#
+}

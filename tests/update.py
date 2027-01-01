@@ -95,9 +95,17 @@ def run(bin_path, *args, env, expect=0):
 
 
 def make_env(home, server_url):
-    return dict(os.environ, HOME=str(home),
-                ISH_RELEASES_API=f'{server_url}/api/latest',
-                ISH_DOWNLOAD_BASE=f'{server_url}/releases')
+    env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'TMPDIR')
+           if key in os.environ}
+    env.update(HOME=str(home),
+               XDG_CONFIG_HOME=str(home / 'xdg-config'),
+               XDG_DATA_HOME=str(home / 'xdg-data'),
+               XDG_CACHE_HOME=str(home / 'xdg-cache'),
+               XDG_RUNTIME_DIR=str(home / 'xdg-runtime'),
+               ISH_SOCKET=str(home / 'ish-test.sock'),
+               ISH_RELEASES_API=f'{server_url}/api/latest',
+               ISH_DOWNLOAD_BASE=f'{server_url}/releases')
+    return env
 
 
 with tempfile.TemporaryDirectory(prefix='ish-update-') as tmp:
@@ -151,7 +159,17 @@ with tempfile.TemporaryDirectory(prefix='ish-update-') as tmp:
         assert binary_version(inst) == alternate
 
         # Force reinstalls the current version even when not newer.
-        fixture(root, current, f'#!/bin/sh\nprintf "ish {current}\\n"\n')
+        rel = root / 'releases' / f'v{current}'
+        rel.mkdir(parents=True, exist_ok=True)
+        name = f'ish-{current}-{target()}.tar.gz'
+        archive = rel / name
+        with tarfile.open(archive, 'w:gz') as tf:
+            data = Path(binary).read_bytes()
+            info = tarfile.TarInfo('ish')
+            info.size = len(data)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(data))
+        (rel / (name + '.sha256')).write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {name}\n')
         set_latest(root, current)
         home = Path(tmp) / 'force'
         home.mkdir()
@@ -161,7 +179,10 @@ with tempfile.TemporaryDirectory(prefix='ish-update-') as tmp:
         out = run(inst, 'update', '--force', env=env).stdout
         assert f'reinstalled {current}' in out, out
         assert binary_version(inst) == current
-        assert inst.read_bytes() != before
+        assert inst.read_bytes() == before
+        out = run(inst, 'update', '--rollback', env=env).stdout
+        assert f'rolled back to {current}' in out, out
+        assert binary_version(inst) == current
 
         # Checksum mismatch refuses to replace the binary.
         broken = f'{int(current.split(".")[0])}.{int(current.split(".")[1])}.{int(current.split(".")[2]) + 2}'
@@ -189,6 +210,86 @@ with tempfile.TemporaryDirectory(prefix='ish-update-') as tmp:
         assert proc.returncode != 0 and 'cannot download' in proc.stderr, (proc.stdout, proc.stderr)
         assert inst.read_bytes() == before
         assert not list(inst.parent.glob('.ish-update-*'))
+
+        # Empty/repeated flags fail before issuing a request; --rollback is standalone.
+        home = Path(tmp) / 'badflags'
+        home.mkdir()
+        inst = copy_binary(home)
+        env = make_env(home, base)
+        before_requests = len(server.requests)
+        before = inst.read_bytes()
+        for bad_args in (('update', '--version', ''), ('update', '--version=',),
+                         ('update', '--version', current, '--version', newer),
+                         ('update', '--version=' + current, '--version', newer),
+                         ('update', '--rollback', '--force')):
+            proc = run(inst, *bad_args, env=env, expect=None)
+            assert proc.returncode != 0, (bad_args, proc.stdout, proc.stderr)
+        assert len(server.requests) == before_requests
+        assert inst.read_bytes() == before
+        proc = run(inst, 'update', '--rollback', env=env, expect=None)
+        assert proc.returncode != 0 and 'rollback metadata is missing' in proc.stderr, (proc.stdout, proc.stderr)
+
+        # Nested tag_name is not treated as the root release tag.
+        (root / 'api' / 'latest').write_text(json.dumps({'metadata': {'tag_name': f'v{newer}'}}))
+        home = Path(tmp) / 'nestedtag'
+        home.mkdir()
+        inst = copy_binary(home)
+        proc = run(inst, 'update', env=make_env(home, base), expect=None)
+        assert proc.returncode != 0 and 'cannot parse latest release' in proc.stderr, (proc.stdout, proc.stderr)
+
+        # A failed update leaves an existing verified rollback pair intact.
+        home = Path(tmp) / 'preservebackup'
+        home.mkdir()
+        inst = copy_binary(home)
+        env = make_env(home, base)
+        rel = root / 'releases' / f'v{current}'
+        rel.mkdir(parents=True, exist_ok=True)
+        name = f'ish-{current}-{target()}.tar.gz'
+        archive = rel / name
+        with tarfile.open(archive, 'w:gz') as tf:
+            data = Path(binary).read_bytes()
+            info = tarfile.TarInfo('ish')
+            info.size = len(data)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(data))
+        (rel / (name + '.sha256')).write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {name}\n')
+        set_latest(root, current)
+        inst.chmod(0o750)
+        run(inst, 'update', '--force', env=env)
+        assert inst.stat().st_mode & 0o777 == 0o750
+        backup_before = (inst.parent / (inst.parent / '.ish.previous.meta').read_text().splitlines()[1]).read_bytes()
+        set_latest(root, '88.88.88')
+        proc = run(inst, 'update', env=env, expect=None)
+        assert proc.returncode != 0
+        assert (inst.parent / (inst.parent / '.ish.previous.meta').read_text().splitlines()[1]).read_bytes() == backup_before
+        proc = run(inst, 'update', '--rollback', env=env)
+        assert proc.returncode == 0 and binary_version(inst) == current
+
+        assert inst.stat().st_mode & 0o777 == 0o750
+
+        # Corrupt rollback data is refused without touching the installed binary.
+        home = Path(tmp) / 'corruptbackup'
+        home.mkdir()
+        inst = copy_binary(home)
+        env = make_env(home, base)
+        rel = root / 'releases' / f'v{current}'
+        rel.mkdir(parents=True, exist_ok=True)
+        name = f'ish-{current}-{target()}.tar.gz'
+        archive = rel / name
+        with tarfile.open(archive, 'w:gz') as tf:
+            data = Path(binary).read_bytes()
+            info = tarfile.TarInfo('ish')
+            info.size = len(data)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(data))
+        (rel / (name + '.sha256')).write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {name}\n')
+        set_latest(root, current)
+        run(inst, 'update', '--force', env=env)
+        before = inst.read_bytes()
+        (inst.parent / (inst.parent / '.ish.previous.meta').read_text().splitlines()[1]).write_bytes(b'corrupt')
+        proc = run(inst, 'update', '--rollback', env=env, expect=None)
+        assert proc.returncode != 0 and 'integrity check failed' in proc.stderr
+        assert inst.read_bytes() == before
 
         # Invalid version and unknown options fail without changes.
         home = Path(tmp) / 'invalid'

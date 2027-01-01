@@ -68,6 +68,11 @@ def interactive():
         lines = snapshot()
         assert lines[:2] == ['ec', 'ho alpha beta'], lines
         assert f'2 {2 + len(lines[1])} fg=8 memo=ish' in lines[2], lines
+        # Cycling must never insert or execute the proposed suffix by itself.
+        send(b'\x1bn')
+        assert snapshot()[:2] == ['ec', 'ho alternate']
+        send(b'\x1bp')
+        assert snapshot()[:2] == ['ec', 'ho alpha beta']
         send(b'\x1bf')
         lines = snapshot()
         assert lines[:2] == ['echo', ' alpha beta'], lines
@@ -171,6 +176,9 @@ with tempfile.TemporaryDirectory(prefix='ish-', dir='/tmp') as tmp:
         run('daemon','reload')
         cfg.write_text('[prompt]\nasync=true\nformat="directory docker_context"\n')
         env['DOCKER_CONTEXT'] = 'ASYNC'
+        assert rpc(f'R\t\techo alternate\t{home}') == 'OK'
+        for _ in range(2):
+            assert rpc(f'R\t\techo alpha beta\t{home}') == 'OK'
         interactive()
         cfg.unlink(missing_ok=True)
         print(run('benchmark','--runs','15'))

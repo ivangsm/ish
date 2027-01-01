@@ -1,6 +1,6 @@
 namespace ish
 
-const VERSION: str = "1.1.1"
+const VERSION: str = "1.2.0"
 
 fn say(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
@@ -46,6 +46,9 @@ fn run_cli() -> u8 needs { std.sys.Host } {
     if cmd == "suggest" {
         return cmd_suggest(args)
     }
+    if cmd == "dirs" {
+        return cmd_dirs(args)
+    }
     if cmd == "highlight" {
         return cmd_highlight(args)
     }
@@ -85,12 +88,13 @@ fn print_help() -> () needs { std.sys.Stdio } {
     let _ = say("  record PREV CMD CWD               append a command event\n")
     let _ = say("  plugin add|install|update|rollback|list|load|status\n")
     let _ = say("  suggest PREFIX [--prev CMD] [--cwd DIR]\n")
+    let _ = say("  dirs [QUERY ...] [--cwd DIR] [--limit N] [--local] [--hidden] [--fzf]\n  dirs --pin [DIR] | --unpin [DIR] | --pins\n")
     let _ = say("  highlight LINE [--cwd DIR]        print zsh region_highlight\n")
     let _ = say("  daemon reload|stop|status\n")
-    let _ = say("  history clean [--apply] | benchmark [--runs N]\n")
+    let _ = say("  history search [TEXT] [--cwd DIR] [--global] [--limit N]\n  history clean [--apply] | history forget --cwd ABSOLUTE_DIR [--apply]\n  benchmark [--runs N]\n")
     let _ = say("  stats | doctor | config show|init|check\n")
-    let _ = say("  update [--check] [--version X] [--force]\n")
-    let _ = say("  Zsh: ish-private on|off|status, Right accepts, Alt+F accepts a word\n")
+    let _ = say("  update [--check] [--version X] [--force] | update --rollback\n")
+    let _ = say("  Zsh: ish-private on|off|status, Right accepts, Alt+F accepts a word\n  Alt+N/P cycles suggestions, ish-jump [QUERY ...] navigates\n")
 }
 
 fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
@@ -136,7 +140,7 @@ fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     let exe = std.sys.Process.self_path() ?? env_or("ISH_BIN", "ish")
     let sock = socket_path()
-    let script = zsh_script(exe, sock, effective_config())
+    let script = zsh_script(exe, sock, effective_config(false))
     // Append statically resolved plugin source lines from the installed lock.
     let mut_text = script
     let lines = try { load_lines(plugins_lock_path())? } catch { std.sys.IoError { .. } => Vec.new(), std.Malformed { .. } => {
@@ -156,6 +160,7 @@ fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Host } {
 fn cmd_daemon(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let sock = flag_value(args, "--socket", socket_path())
     if args.len() < 2u64 || args[1].starts_with("--socket") { return daemon_run(sock) }
+    if args[1] == "ready" { return if daemon_ready(sock) { 0u8 } else { 1u8 } }
     let op = match args[1] {
         "stop" => "STOP",
         "reload" => "RELOAD",
@@ -173,7 +178,7 @@ fn cmd_record(args: Vec<str>) -> u8 needs { std.sys.Host } {
         return 2u8
     }
     let rcfg = effective_config()
-    if !suggestions_active(rcfg.suggest) || !rcfg.suggest.persist || history_private(args[2]) || args[2].len() > MAX_COMMAND_BYTES {
+    if !suggestions_active(rcfg.suggest) || !rcfg.suggest.persist || excluded_dir(rcfg.suggest, args[3]) || history_private(args[2]) || args[2].len() > MAX_COMMAND_BYTES {
         return 0u8
     }
     let now = std.time.wall_ns() / 1000000000i64
@@ -292,7 +297,7 @@ fn cmd_suggest(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let prev = flag_value(args, "--prev", "")
     let cwd = flag_value(args, "--cwd", env_or("PWD", "."))
     let cfg = effective_config()
-    if !suggestions_active(cfg.suggest) {
+    if !suggestions_active(cfg.suggest) || excluded_dir(cfg.suggest, cwd) {
         return 1u8
     }
     let model = load_combined_model(cfg.suggest)
@@ -335,6 +340,8 @@ fn cmd_stats() -> u8 needs { std.sys.Host } {
 
 fn cmd_doctor() -> u8 needs { std.sys.Host } {
     let _ = say("ish $VERSION\n")
+    let exe = std.sys.Process.self_path() ?? "unknown"
+    let _ = say("executable\t$exe\n")
     let _ = say("config\t${config_path()}\n")
     let _ = say("manifest\t${plugins_manifest_path()}\n")
     let _ = say("lock\t${plugins_lock_path()}\n")
@@ -350,14 +357,26 @@ fn cmd_doctor() -> u8 needs { std.sys.Host } {
     let valid = parsed.is_some()
     let cfg = parsed ?? Config.safe()
     let _ = say("valid\t$valid\nsuggestions\t${suggestions_active(cfg.suggest)}\npersist\t${cfg.suggest.persist && suggestions_active(cfg.suggest)}\n")
+    let healthy = valid
+    let fzf = std.sys.which("fzf", .BinaryOnly)
+    let want_fzf = cfg.complete.fzf || cfg.complete.history
+    if want_fzf && fzf.is_none() { healthy = false }
+    let _ = say("fzf\t${fzf ?? "missing"} enabled=$want_fzf\n")
+    let conflicts = env_or("ISH_KEY_CONFLICTS", "")
+    let duplicate = cfg.complete.fzf && cfg.complete.history && cfg.complete.key == "^R"
+    if duplicate { conflicts.push("^R=two-pickers "); healthy = false }
+    let _ = say("key_conflicts\t${if conflicts.len() == 0u64 { "none reported" } else { conflicts.trim() }}\n")
+    let _ = say("excluded_dirs\t${cfg.suggest.exclude_dirs.len()}\n")
     if alive {
         let info = daemon_rpc(sock, "INFO") ?? "unavailable"
+        let compatible = daemon_compatible(info)
+        if !compatible || info.contains("valid=false") { healthy = false }
+        let _ = say("compatible\t$compatible\n")
         let _ = say("daemon\t$info\nping_us\t$elapsed_us\n")
     }
     let specs = load_manifest(plugins_manifest_path()) ?? return fail_msg("manifest", "invalid")
     let locks = load_lock(plugins_lock_path()) ?? return fail_msg("lock", "invalid")
     let _ = say("plugins\t${specs.len()}\tinstalled=${locks.len()}\n")
-    let healthy = valid
     for l in locks {
         if !plugin_verified(l) { let _ = say("unverified\t${l.name}\n"); healthy = false }
     }
@@ -389,7 +408,7 @@ fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Host } {
             let _ = say("ish: $path already exists (not overwritten)\n")
             return 1u8
         }
-        let content = "# ish — run ish config show for all effective settings\n[prompt]\ntheme = \"default\"\n\n[suggest]\nenabled = true\npersist = true\nbootstrap_history = true\nprivate_mode = false\n\n[highlight]\nenabled = true\n"
+        let content = "# ish — run ish config show for all effective settings\n[prompt]\ntheme = \"default\"\n\n[suggest]\nenabled = true\npersist = true\nbootstrap_history = true\nprivate_mode = false\n\n[highlight]\nenabled = true\n\n# [complete]\n# fzf = true\n# history = true\n# key = \"^[c\"\n"
         let res = try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { kind, .. } => {
             let _ = say("ish: cannot write $path: $kind\n")
             false
@@ -404,20 +423,6 @@ fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Host } {
         let _ = say("ish: unknown config subcommand '$sub'\n")
         2u8
     }
-}
-
-fn cmd_history(args: Vec<str>) -> u8 needs { std.sys.Host } {
-    if args.len() < 2u64 || args[1] != "clean" || args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--apply") {
-        return fail_msg("usage", "ish history clean [--apply]")
-    }
-    let dry = args.len() == 2u64
-    let (removed, scrubbed) = history_cleanup(events_path(), dry) ?? return fail_msg("cannot clean", events_path())
-    let _ = say("preview=$dry removed=$removed sanitized=$scrubbed\n")
-    if !dry && daemon_ping(socket_path()) {
-        let reply = daemon_rpc(socket_path(), "RELOAD") ?? "ERR"
-        if reply != "OK" { return fail_msg("reload failed", "restart the daemon") }
-    }
-    0u8
 }
 
 fn cmd_benchmark(args: Vec<str>) -> u8 needs { std.sys.Host } {

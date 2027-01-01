@@ -33,8 +33,9 @@ pub struct PromptConfig {
     branch_color: str = "1;35"
 }
 
-@derive(Copy)
 pub struct SuggestConfig {
+    exclude_dirs: Vec<str> = Vec.new<str>()
+    color: u64 = 8
     enabled: bool = true
     persist: bool = true
     private_mode: bool = false
@@ -49,10 +50,17 @@ pub struct HighlightConfig {
     enabled: bool = true
 }
 
+pub struct CompleteConfig {
+    fzf: bool = false
+    history: bool = false
+    key: str = "^[c"
+}
+
 pub struct Config {
     prompt: PromptConfig = PromptConfig {}
     suggest: SuggestConfig = SuggestConfig {}
     highlight: HighlightConfig = HighlightConfig {}
+    complete: CompleteConfig = CompleteConfig {}
 }
 
 fn table_of(v: toml.Value, key: str) -> toml.Value {
@@ -68,10 +76,19 @@ fn valid_color(text: str) -> bool {
     true
 }
 
-fn valid_config(root: toml.Value, prompt: toml.Value, suggest: toml.Value, highlight: toml.Value) -> bool {
+fn valid_complete_key(key: str) -> bool {
+    if key.starts_with("-") || key.len() == 0u64 || key.len() > 32u64 { return false }
+    let bytes: [u8] = key
+    for b in bytes {
+        if b < 33u8 || b > 126u8 || b == '\'' { return false }
+    }
+    true
+}
+
+fn valid_config(root: toml.Value, prompt: toml.Value, suggest: toml.Value, highlight: toml.Value, complete: toml.Value) -> bool {
     if root is .Table { entries } {
         for e in entries {
-            if e.key != "prompt" && e.key != "suggest" && e.key != "highlight" { return false }
+            if e.key != "prompt" && e.key != "suggest" && e.key != "highlight" && e.key != "complete" { return false }
         }
     }
     if root.get("prompt").is_some() && root.get_table("prompt").is_none() { return false }
@@ -119,6 +136,8 @@ fn valid_config(root: toml.Value, prompt: toml.Value, suggest: toml.Value, highl
             let ok = match field.key {
                 "enabled" => suggest.get_bool("enabled").is_some(),
                 "persist" => suggest.get_bool("persist").is_some(),
+                "exclude_dirs" => suggest.get_array("exclude_dirs").is_some(),
+                "color" => if field.value is .Int { v } { v >= 0i64 && v <= 255i64 } else { false },
                 "private_mode" => suggest.get_bool("private_mode").is_some(),
                 "repository" => suggest.get_bool("repository").is_some(),
                 "decay_days" => if field.value is .Int { v } { v >= 0i64 && v <= 3650i64 } else { false },
@@ -139,6 +158,18 @@ fn valid_config(root: toml.Value, prompt: toml.Value, suggest: toml.Value, highl
             if !ok { return false }
         }
     }
+    if root.get("complete").is_some() && root.get_table("complete").is_none() { return false }
+    if complete is .Table { entries } {
+        for field in entries {
+            let ok = match field.key {
+                "history" => complete.get_bool("history").is_some(),
+                "fzf" => complete.get_bool("fzf").is_some(),
+                "key" => valid_complete_key(complete.get_str("key") ?? ""),
+                _ => false,
+            }
+            if !ok { return false }
+        }
+    }
     let theme = prompt.get_str("theme") ?? "default"
     let style = prompt.get_str("directory_style") ?? "repo"
     if style != "repo" && style != "truncate" && style != "full" { return false }
@@ -150,7 +181,8 @@ pub fn Config.parse(text: str) -> Config fails { std.Malformed } {
     let prompt = table_of(root, "prompt")
     let suggest = table_of(root, "suggest")
     let highlight = table_of(root, "highlight")
-    if !valid_config(root, prompt, suggest, highlight) { fail std.Malformed { at: 0u64 } }
+    let complete = table_of(root, "complete")
+    if !valid_config(root, prompt, suggest, highlight, complete) { fail std.Malformed { at: 0u64 } }
     let defaults = Config {}
     let theme = prompt.get_str("theme") ?? "default"
     let prompt_cfg = PromptConfig {
@@ -185,7 +217,18 @@ pub fn Config.parse(text: str) -> Config fails { std.Malformed } {
         directory_color: prompt.get_str("directory_color") ?? if theme == "ocean" { "1;34" } else { defaults.prompt.directory_color }
         branch_color: prompt.get_str("branch_color") ?? if theme == "ocean" { "1;36" } else { defaults.prompt.branch_color }
     }
+    let excluded: Vec<str> = Vec.new()
+    if suggest.get_array("exclude_dirs") is .Some(items) {
+        for item in move items {
+            if item is .Str { v } {
+                if !v.starts_with("/") || !valid_dir_text(v) || v.contains("\x00") { fail std.Malformed { at: 0u64 } }
+                excluded.push(std.path.normalize(v))
+            } else { fail std.Malformed { at: 0u64 } }
+        }
+    }
     let suggest_cfg = SuggestConfig {
+        exclude_dirs: excluded
+        color: (suggest.get_int("color") ?? 8i64).to_u64()
         enabled: suggest.get_bool("enabled") ?? defaults.suggest.enabled
         persist: suggest.get_bool("persist") ?? defaults.suggest.persist
         private_mode: suggest.get_bool("private_mode") ?? defaults.suggest.private_mode
@@ -197,7 +240,12 @@ pub fn Config.parse(text: str) -> Config fails { std.Malformed } {
     let highlight_cfg = HighlightConfig {
         enabled: highlight.get_bool("enabled") ?? defaults.highlight.enabled
     }
-    Config { prompt: prompt_cfg, suggest: suggest_cfg, highlight: highlight_cfg }
+    let complete_cfg = CompleteConfig {
+        history: complete.get_bool("history") ?? false
+        fzf: complete.get_bool("fzf") ?? defaults.complete.fzf
+        key: complete.get_str("key") ?? defaults.complete.key
+    }
+    Config { prompt: prompt_cfg, suggest: suggest_cfg, highlight: highlight_cfg, complete: complete_cfg }
 }
 
 pub fn config_text(config: Config) -> str {
@@ -234,6 +282,10 @@ pub fn config_text(config: Config) -> str {
     out.push("directory_color = ${toml_quote(config.prompt.directory_color)}\n")
     out.push("branch_color = ${toml_quote(config.prompt.branch_color)}\n")
     out.push("[suggest]\n")
+    out.push("color = ${config.suggest.color}\n")
+    let excluded: Vec<str> = Vec.new()
+    for dir in config.suggest.exclude_dirs { excluded.push(toml_quote(dir)) }
+    out.push("exclude_dirs = [${std.text.join(excluded, ", ")}]\n")
     out.push("enabled = ${config.suggest.enabled}\n")
     out.push("persist = ${config.suggest.persist}\n")
     out.push("private_mode = ${config.suggest.private_mode}\n")
@@ -243,6 +295,10 @@ pub fn config_text(config: Config) -> str {
     out.push("bootstrap_history = ${config.suggest.bootstrap_history}\n")
     out.push("[highlight]\n")
     out.push("enabled = ${config.highlight.enabled}\n")
+    out.push("[complete]\n")
+    out.push("history = ${config.complete.history}\n")
+    out.push("fzf = ${config.complete.fzf}\n")
+    out.push("key = ${toml_quote(config.complete.key)}\n")
     out
 }
 
@@ -250,14 +306,16 @@ pub fn Config.safe() -> Config {
     Config { suggest: SuggestConfig { enabled: false, persist: false, bootstrap_history: false } }
 }
 
-pub fn effective_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn effective_config(session: bool = true) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let path = config_path()
-    try { Config.load(path)? } catch {
+    let config = try { Config.load(path)? } catch {
         _ => {
             std.sys.Stdio.eprintln("ish: cannot read or validate $path. History disabled.")
             Config.safe()
         },
     }
+    if session && env_or("ISH_SESSION_PRIVATE", "") == "1" { config.suggest.private_mode = true }
+    config
 }
 
 pub fn suggestions_active(config: SuggestConfig) -> bool {
@@ -278,6 +336,8 @@ test "default config has defaults" {
     assert c.prompt.format == "directory git_branch git_status docker_context tools duration"
     assert c.suggest.enabled
     assert c.highlight.enabled
+    assert !c.complete.fzf
+    assert c.complete.key == "^[c"
 }
 
 test "parse partial toml keeps defaults" {
@@ -293,9 +353,32 @@ test "parse partial toml keeps defaults" {
 test "config validates privacy options and roundtrips" {
     let config = Config.parse(config_text(Config {}))?
     assert config.suggest.persist
-    for bad in ["[suggest", "[suggest]\nenabled = 1", "[suggest]\npersit = false", "[prompt]\nbranch_color = \"oops\""] {
+    assert !config.complete.fzf
+    let with_complete = Config.parse("[complete]\nfzf = true\nkey = \"^Xf\"\n")?
+    assert with_complete.complete.fzf
+    assert with_complete.complete.key == "^Xf"
+    for bad in ["[suggest", "[suggest]\nenabled = 1", "[suggest]\npersit = false", "[prompt]\nbranch_color = \"oops\"", "[complete]\nfzf = 1", "[complete]\nkey = \"\""] {
         let parsed: Option<Config> = try Config.parse(bad)
         assert parsed.is_none()
     }
     assert !suggestions_active(Config.safe().suggest)
+}
+
+test "project privacy and editor settings are strict and roundtrip" {
+    let parsed = Config.parse(r#"[suggest]
+exclude_dirs = ["/work/one/", "/work/two words"]
+color = 243
+[complete]
+history = true
+"#)?
+    let c = Config.parse(config_text(parsed))?
+    assert c.suggest.exclude_dirs.len() == 2u64
+    assert c.suggest.exclude_dirs[0] == "/work/one"
+    assert c.suggest.exclude_dirs[1] == "/work/two words"
+    assert c.suggest.color == 243u64
+    assert c.complete.history
+    for input in ["exclude_dirs = [1]", "exclude_dirs = [\"relative\"]", "color = -1", "color = 256"] {
+        let bad: Option<Config> = try Config.parse("[suggest]\n$input")
+        assert bad.is_none()
+    }
 }

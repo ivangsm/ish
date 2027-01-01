@@ -1,0 +1,477 @@
+namespace ish
+
+const DIRS_DEFAULT_LIMIT: u64 = 500u64
+const DIRS_MAX_LIMIT: u64 = 5000u64
+const DIRS_CACHE_VERSION: str = "ish-dirs-v2"
+
+pub struct DirCandidate {
+    path: str
+    local: bool
+    score: i64
+    visits: u64
+    pinned: bool = false
+    exact: bool = false
+    dir_visits: u64
+    last_ts: i64
+}
+
+@derive(Copy)
+pub struct DirSummary {
+    visits: u64
+    last_ts: i64
+}
+
+pub fn valid_dir_text(path: str) -> bool {
+    let bytes: [u8] = path
+    for b in bytes { if b < 32u8 || b == 127u8 { return false } }
+    path.len() > 0u64
+}
+
+fn dir_weight(age_days: i64, decay_days: u64) -> i64 {
+    if decay_days == 0u64 { return 1i64 }
+    let span = decay_days.to_i64()
+    let age = if age_days < 0i64 { 0i64 } else { age_days }
+    if age < span { span - age } else { 1i64 }
+}
+
+fn dir_age_days(ts: i64, now: i64) -> i64 {
+    if ts > 0i64 && now > ts { (now - ts) / 86400i64 } else { 0i64 }
+}
+
+fn dir_score(summary: DirSummary, now: i64, decay_days: u64) -> i64 {
+    summary.visits.to_i64() * 7i64 + dir_weight(dir_age_days(summary.last_ts, now), decay_days)
+}
+
+// Parse from the tail so max_events applies before aggregation. Never copy
+// previous commands into the directory index, even transiently.
+fn summarize_event_dirs(text: str, limit: u64) -> Map<str, DirSummary> {
+    let out = Map.new<str, DirSummary>()
+    let lines = text.lines()
+    let i = lines.len()
+    let remaining = limit
+    while i > 0u64 && remaining > 0u64 {
+        i -= 1u64
+        let row = lines[i].split("\t")
+        if row.len() != 4u64 || history_private(unesc_field(row[2])) { continue }
+        remaining -= 1u64
+        let path = unesc_field(row[3])
+        if !path.starts_with("/") || !valid_dir_text(path) { continue }
+        let ts = std.num.parse_i64(row[0]) ?? 0i64
+        let prior = out.get_view(path) ?? DirSummary { visits: 0u64, last_ts: 0i64 }
+        out.insert(path, DirSummary { visits: prior.visits + 1u64, last_ts: std.num.max(ts, prior.last_ts) })
+    }
+    out
+}
+
+fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+fn cache_file() -> str needs { std.sys.Env } {
+    "${cache_dir()}/dirs.index"
+}
+
+fn load_summaries(events_path: str, max_events: u64, policy: str) -> Option<Map<str, DirSummary>> needs { std.sys.Fs, std.sys.Env } {
+    let st = try { std.sys.Fs.stat(events_path)? } catch { std.sys.IoError { .. } => return Option.Some(Map.new<str, DirSummary>()) }
+    let cache = cache_file()
+    let text = try { std.sys.Fs.read_text(cache)? } catch {
+        std.sys.IoError { .. } => return Option.None,
+        std.Malformed { .. } => return Option.None,
+    }
+    let lines = text.lines()
+    if lines.len() == 0u64 { return Option.None }
+    let meta = lines[0].split("\t")
+    if meta.len() != 6u64 || meta[5] != policy { return Option.None }
+    let version = meta[0].clone()
+    let cached_path = meta[1].clone()
+    if version != DIRS_CACHE_VERSION || cached_path != esc_field(events_path) { return Option.None }
+    let cached_len = std.num.parse_u64(meta[2].clone()) ?? return Option.None
+    let cached_mtime = std.num.parse_i64(meta[3].clone()) ?? return Option.None
+    let cached_max = std.num.parse_u64(meta[4].clone()) ?? return Option.None
+    if cached_len != st.len || cached_mtime != st.modified.ns || cached_max != max_events { return Option.None }
+    let out: Map<str, DirSummary> = Map.new<str, DirSummary>()
+    for i in 1..lines.len() {
+        if lines[i].len() == 0u64 { continue }
+        let parts = lines[i].split("\t")
+        if parts.len() != 3u64 { return Option.None }
+        let path = unesc_field(parts[0])
+        let visits = std.num.parse_u64(parts[1].clone()) ?? return Option.None
+        let last_ts = std.num.parse_i64(parts[2].clone()) ?? return Option.None
+        out.insert(path, DirSummary { visits, last_ts })
+    }
+    Option.Some(out)
+}
+
+fn save_summaries(events_path: str, summary: Map<str, DirSummary>, config: SuggestConfig, policy: str, size: u64, modified: i64) needs { std.sys.Fs, std.sys.Env } {
+    let st = try { std.sys.Fs.stat(events_path)? } catch { std.sys.IoError { .. } => return }
+    if st.len != size || st.modified.ns != modified { return }
+    let cache = cache_file()
+    let dir = std.path.parent(cache) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let text = "${DIRS_CACHE_VERSION}\t${esc_field(events_path)}\t${st.len}\t${st.modified.ns}\t${config.max_events}\t$policy\n"
+    for path in summary.keys_view() {
+        if excluded_dir(config, path) { continue }
+        match summary.get_view(path) {
+            .Some(s) => {
+                text.push("${esc_field(path)}\t${s.visits}\t${s.last_ts}\n")
+            },
+            .None => {},
+        }
+    }
+    let _ = save_private_text(cache, text)
+}
+
+fn save_private_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let file = std.sys.AtomicFile.create(path, 384u32) ?? return false
+    try { std.sys.AtomicFile.write_all(file, text)? } catch {
+        std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move file); return false },
+    }
+    std.sys.AtomicFile.commit(move file) ?? return false
+    true
+}
+
+fn directory_commands(path: str, config: SuggestConfig) -> Map<str, DirSummary> needs { std.sys.Fs, std.sys.Env } {
+    let policy = sha256_hex(std.text.join(config.exclude_dirs, "\n"))
+    if load_summaries(path, config.max_events, policy) is .Some(hit) { return hit }
+    let before = std.sys.Fs.stat(path) ?? return Map.new<str, DirSummary>()
+    let raw = std.sys.Fs.read_text(path) ?? return Map.new<str, DirSummary>()
+    let summary = summarize_event_dirs(raw, config.max_events)
+    save_summaries(path, summary, config, policy, before.len, before.modified.ns)
+    summary
+}
+
+fn query_matches(path: str, tokens: Vec<str>) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    for token in tokens { if token.len() > 0u64 && !lower.contains(token) { return false } }
+    true
+}
+
+fn has_hidden_component(path: str) -> bool {
+    for part in path.split("/") { if part.starts_with(".") && part != "." && part != ".." { return true } }
+    false
+}
+
+fn dirs_data_path(kind: str) -> str needs { std.sys.Env } { "${events_path()}.dirs.${kind}" }
+
+fn load_path_counts(path: str) -> Option<Map<str, DirSummary>> needs { std.sys.Fs } {
+    let out = Map.new<str, DirSummary>()
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Option.Some(out),
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option.None,
+    }
+    for line in text.lines() {
+        if line.len() == 0u64 { continue }
+        let fields = line.split("\t")
+        if fields.len() != 3u64 { return Option.None }
+        let p = unesc_field(fields[0])
+        let n = std.num.parse_u64(fields[1].clone()) ?? return Option.None
+        let ts = std.num.parse_i64(fields[2].clone()) ?? return Option.None
+        if !valid_dir_text(p) || !p.starts_with("/") || out.contains(p) { return Option.None }
+        out.insert(p, DirSummary { visits: n, last_ts: ts })
+    }
+    Option.Some(out)
+}
+
+fn save_path_counts(path: str, values: Map<str, DirSummary>) -> bool needs { std.sys.Fs } {
+    let body = ""
+    for p in values.keys_view() {
+        match values.get_view(p) { .Some(v) => body.push("${esc_field(p)}\t${v.visits}\t${v.last_ts}\n"), .None => {} }
+    }
+    let parent = std.path.parent(path) ?? "."
+    let made = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return false }
+    save_private_text(path, body)
+}
+
+fn dir_data_mutate(kind: str, path: str, remove: bool, limit: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !valid_dir_text(path) { return false }
+    let store = dirs_data_path(kind)
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(store) ?? ".")?; true } catch { std.sys.IoError { .. } => false }
+    let guard = std.sys.Fs.lock_path(dirs_data_path("lock")) ?? return false
+    defer std.sys.Fs.Lock.release(move guard)
+    let data = load_path_counts(store) ?? return false
+    if remove { data.remove(path); return save_path_counts(store, data) }
+    let old = data.get_view(path)
+    let count = match old { .Some(v) => std.num.min(v.visits, limit) + 1u64, .None => 1u64 }
+    // Keep a bounded, most-recently-used list of distinct destinations.
+    if kind == "visits" {
+        let _ = data.shift_remove(path)
+        while data.len() >= limit {
+            let key = data.keys_view()[0].clone()
+            let _ = data.shift_remove(key)
+        }
+    }
+    let ts = std.time.wall_ns() / 1000000000i64
+    data.insert(path.clone(), DirSummary { visits: count, last_ts: ts })
+    save_path_counts(store, data)
+}
+
+pub fn forget_dirs(cwd: str, apply: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    let store_lock = dirs_data_path("lock")
+    let parent = std.path.parent(store_lock) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    let guard = std.sys.Fs.lock_path(store_lock) ?? return Option.None
+    defer std.sys.Fs.Lock.release(move guard)
+    let paths = [dirs_data_path("visits"), dirs_data_path("pins")]
+    let matches: u64 = 0u64
+    for path in paths {
+        let data = load_path_counts(path) ?? return Option.None
+        let doomed: Vec<str> = Vec.new()
+        for p in data.keys_view() { if path_under(p, cwd) { doomed.push(p.clone()); matches += 1u64 } }
+        if apply && doomed.len() > 0u64 {
+            for p in move doomed { data.remove(p) }
+            if !save_path_counts(path, data) { return Option.None }
+        }
+    }
+    if apply {
+        let _ = try { std.sys.Fs.remove(cache_file())?; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            std.sys.IoError { .. } => return Option.None,
+        }
+    }
+    Option.Some(matches)
+}
+
+fn dirs_enabled(settings: Config, cwd: str, local_only: bool) -> bool needs { std.sys.Fs } {
+    !local_only && settings.suggest.persist && suggestions_active(settings.suggest) && !excluded_dir(settings.suggest, cwd)
+}
+
+pub fn format_age(now: i64, ts: i64) -> str {
+    if ts <= 0i64 { return "unknown" }
+    let age = if now > ts { now - ts } else { 0i64 }
+    if age == 0i64 { return "now" }
+    if age < 60i64 { return "${age}s" }
+    if age < 3600i64 { return "${age / 60i64}m" }
+    if age < 86400i64 { return "${age / 3600i64}h" }
+    "${age / 86400i64}d"
+}
+
+fn short_home(path: str, home: str) -> str {
+    if home.len() == 0u64 { return path.clone() }
+    if path == home { return "~" }
+    if path.len() > home.len() && path.starts_with(home) && path[home.len()..].starts_with("/") {
+        return "~${path[home.len()..]}"
+    }
+    path.clone()
+}
+
+fn base_name(path: str) -> str {
+    let name = try { std.path.file_name(path)? } catch { std.NotFound { .. } => return path.clone() }
+    name
+}
+
+pub fn fzf_display(c: DirCandidate, home: str, now: i64) -> str {
+    let out = ""
+    if c.pinned { out.push("\x1b[33m★\x1b[0m ") }
+    if c.local {
+        let name = base_name(c.path)
+        out.push("\x1b[36m▸\x1b[0m \x1b[36m${name}/\x1b[0m  \x1b[90mlocal\x1b[0m")
+        return out
+    }
+    let short = short_home(c.path, home)
+    let name = base_name(short)
+    let parent = std.path.parent(short) ?? ""
+    out.push("\x1b[35m↺\x1b[0m ")
+    if parent.len() > 0u64 {
+        out.push("\x1b[90m${parent}/\x1b[0m")
+    }
+    out.push("\x1b[1m${name}/\x1b[0m")
+    let age = format_age(now, c.last_ts)
+    let commands = if c.visits == 1u64 { "1 command" } else { "${c.visits} commands" }
+    let learned = if c.dir_visits == 0u64 { "" } else if c.dir_visits == 1u64 { " · 1 visit" } else { " · ${c.dir_visits} visits" }
+    out.push("  \x1b[90m${age} · ${commands}${learned}\x1b[0m")
+    out
+}
+
+fn dirs_usage() -> u8 needs { std.sys.Stdio } {
+    let _ = say("ish: usage: ish dirs [QUERY ...] [--cwd DIR] [--limit N] [--local] [--hidden] [--fzf] | --pin [DIR] | --unpin [DIR] | --pins\n")
+    2u8
+}
+
+pub fn cmd_dirs(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let origin = std.sys.Env.var("PWD") ?? (std.sys.Fs.resolve(".") ?? ".")
+    let cwd = origin.clone()
+    let limit = DIRS_DEFAULT_LIMIT
+    let local_only = false
+    let hidden = false
+    let fzf_output = false
+    let pin_mode = false
+    let unpin_mode = false
+    let pins_mode = false
+    let visit_mode = false
+    let query = ""
+    let end_options = false
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if end_options { query.push(" $a"); i += 1u64; continue }
+        if a == "--" { end_options = true; i += 1u64; continue }
+        if a == "--pin" { pin_mode = true; i += 1u64; if i < args.len() && !args[i].starts_with("-") { cwd = args[i].clone(); i += 1u64 }; continue }
+        if a == "--unpin" { unpin_mode = true; i += 1u64; if i < args.len() && !args[i].starts_with("-") { cwd = args[i].clone(); i += 1u64 }; continue }
+        if a == "--pins" { pins_mode = true; i += 1u64; continue }
+        if a == "--visit" { visit_mode = true; if i + 1u64 >= args.len() { return dirs_usage() }; cwd = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--local" {
+            local_only = true
+            i = i + 1u64
+            continue
+        }
+        if a == "--hidden" {
+            hidden = true
+            i = i + 1u64
+            continue
+        }
+        if a == "--fzf" {
+            fzf_output = true
+            i = i + 1u64
+            continue
+        }
+        if a == "--cwd" {
+            if i + 1u64 >= args.len() { return dirs_usage() }
+            cwd = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("--cwd=") && a.len() > 6u64 {
+            cwd = a[6u64..].clone()
+            i = i + 1u64
+            continue
+        }
+        if a == "--limit" {
+            if i + 1u64 >= args.len() { return dirs_usage() }
+            let raw = args[i + 1u64].clone()
+            let n = std.num.parse_u64(raw) ?? return fail_msg("dirs", "invalid limit '$raw'")
+            if n == 0u64 || n > DIRS_MAX_LIMIT { return fail_msg("dirs", "limit must be 1..$DIRS_MAX_LIMIT") }
+            limit = n
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("--") { return dirs_usage() }
+        query.push(" $a")
+        i = i + 1u64
+    }
+    let settings = effective_config()
+    let sc = settings.suggest
+    if !valid_dir_text(cwd) { return dirs_usage() }
+    cwd = std.path.normalize(std.path.join(origin, cwd))
+    if pin_mode || unpin_mode || visit_mode {
+        if pins_mode || (pin_mode && unpin_mode) || (visit_mode && (pin_mode || unpin_mode)) || query.len() > 0u64 { return dirs_usage() }
+        if !unpin_mode && !path_is_dir(cwd) { return fail_msg("dirs", "path is not a directory: '$cwd'") }
+        if !dirs_enabled(settings, origin, local_only) || excluded_dir(sc, cwd) {
+            return fail_msg("dirs", "directory storage is disabled in this context")
+        }
+        let kind = if visit_mode { "visits" } else { "pins" }
+        if !dir_data_mutate(kind, cwd, unpin_mode, sc.max_events) { return fail_msg("dirs", "cannot update directory data") }
+        return 0u8
+    }
+    let use_history = dirs_enabled(settings, origin, local_only) && !excluded_dir(sc, cwd)
+    let pins = if use_history { load_path_counts(dirs_data_path("pins")) ?? return fail_msg("dirs", "cannot read pins") } else { Map.new<str, DirSummary>() }
+    if pins_mode {
+        for p in pins.keys_view() {
+            if path_is_dir(p) && !excluded_dir(sc, p) && (hidden || !has_hidden_component(p)) { let _ = say("$p\n") }
+        }
+        return 0u8
+    }
+    let entries = std.sys.Fs.list(cwd) ?? return fail_msg("dirs", "cwd is not a directory or is unreadable: '$cwd'")
+    let now = std.time.wall_ns() / 1000000000i64
+    let commands = if use_history { directory_commands(events_path(), sc) } else { Map.new<str, DirSummary>() }
+    let visits = if use_history { load_path_counts(dirs_data_path("visits")) ?? return fail_msg("dirs", "cannot read visits") } else { Map.new<str, DirSummary>() }
+    let paths = Set.new<str>()
+    let local_paths = Set.new<str>()
+    for entry in entries {
+        if entry.kind == .File { continue }
+        if entry.name == "." || entry.name == ".." || (!hidden && entry.name.starts_with(".")) { continue }
+        if !valid_dir_text(entry.name) { continue }
+        let path = std.path.join(cwd, entry.name)
+        let _ = local_paths.insert(path.clone())
+        let _ = paths.insert(path)
+    }
+    for p in pins.keys_view() { let _ = paths.insert(p.clone()) }
+    for p in visits.keys_view() { let _ = paths.insert(p.clone()) }
+    for p in commands.keys_view() { let _ = paths.insert(p.clone()) }
+    let needle = std.text.ascii_lower_str(query.trim())
+    let tokens = needle.split(" ")
+    let ranked: Vec<DirCandidate> = Vec.new()
+    for path in paths.items_view() {
+        if path == cwd || !path.starts_with("/") || !valid_dir_text(path) { continue }
+        let local = local_paths.contains(path)
+        if !hidden && !local && has_hidden_component(path) { continue }
+        if needle.len() > 0u64 && !query_matches(path, tokens) { continue }
+        let exact = needle.len() > 0u64 && std.text.ascii_lower_str(base_name(path)) == needle
+        let cmd = commands.get_view(path) ?? DirSummary { visits: 0u64, last_ts: 0i64 }
+        let visit = visits.get_view(path) ?? DirSummary { visits: 0u64, last_ts: 0i64 }
+        let last_ts = std.num.max(cmd.last_ts, visit.last_ts)
+        let weight = std.num.min(cmd.visits, sc.max_events) + 4u64 * std.num.min(visit.visits, sc.max_events)
+        let score = dir_score(DirSummary { visits: weight, last_ts }, now, sc.decay_days)
+        ranked.push(DirCandidate { path: path.clone(), local, pinned: pins.contains(path), exact, score, visits: cmd.visits, dir_visits: visit.visits, last_ts })
+    }
+    ranked.sort_by { (a: DirCandidate, b: DirCandidate) -> Ordering =>
+        if a.exact != b.exact { if a.exact { .Less } else { .Greater } }
+        else if a.pinned != b.pinned { if a.pinned { .Less } else { .Greater } }
+        else if a.local != b.local { if a.local { .Less } else { .Greater } }
+        else if !a.local && a.score != b.score { b.score.cmp(a.score) }
+        else { std.text.cmp(a.path, b.path) }
+    }
+    // Check existence and physical exclusions only for the best matches. Keep
+    // room for learned paths even in directories with thousands of children.
+    let reserve = if use_history { limit / 4u64 } else { 0u64 }
+    let results: Vec<DirCandidate> = Vec.new()
+    let overflow: Vec<DirCandidate> = Vec.new()
+    for c in move ranked {
+        if results.len() >= limit { break }
+        let defer_local = c.local && !c.pinned && !c.exact && results.len() >= limit - reserve
+        if defer_local && overflow.len() >= reserve { continue }
+        if !path_is_dir(c.path) || (!local_only && excluded_dir(sc, c.path)) { continue }
+        if defer_local { overflow.push(c) } else { results.push(c) }
+    }
+    for c in move overflow {
+        if results.len() >= limit { break }
+        results.push(c)
+    }
+    let home = env_or("HOME")
+    let text = ""
+    for c in move results {
+        if fzf_output {
+            let display = fzf_display(c, home, now)
+            text.push("${c.path}\t${display}\t${c.path}\n")
+        } else {
+            text.push(c.path)
+            text.push("\n")
+        }
+    }
+    if say(text) { 0u8 } else { 1u8 }
+}
+
+test "summarize event dirs by visits and last visit" {
+    let events = "1000\t\tls\t/recent\n100\t\tls\t/old\n900\t\tls\t/frequent\n1000\t\tls\t/frequent\n1000\t\t private\t/private\n"
+    let summary = summarize_event_dirs(events, 100u64)
+    match summary.get_view("/frequent") {
+        .Some(s) => {
+            assert s.visits == 2u64
+            assert s.last_ts == 1000i64
+        },
+        .None => assert false,
+    }
+    let now = 1000i64
+    let decay = 14u64
+    let frequent = dir_score(DirSummary { visits: 2u64, last_ts: 1000i64 }, now, decay)
+    let old = dir_score(DirSummary { visits: 1u64, last_ts: 100i64 }, now, decay)
+    assert frequent == 28i64
+    assert old == 21i64
+    let stale = dir_score(DirSummary { visits: 1u64, last_ts: 100i64 }, 100i64 + 30i64 * 86400i64, decay)
+    assert stale == 8i64
+    assert summary.get_view("/private").is_none()
+}
+
+test "dir paths and ages" {
+    assert valid_dir_text("/tmp/ok")
+    assert !valid_dir_text("")
+    assert !valid_dir_text("/tmp/bad\nline")
+    assert !valid_dir_text("/tmp/bad\tline")
+    assert !valid_dir_text("/tmp/bad\rline")
+    assert format_age(1000i64, 1000i64) == "now"
+    assert format_age(1059i64, 1000i64) == "59s"
+    assert format_age(1000i64 + 120i64, 1000i64) == "2m"
+    assert format_age(1000i64 + 7200i64, 1000i64) == "2h"
+    assert format_age(1000i64 + 172800i64, 1000i64) == "2d"
+}

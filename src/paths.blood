@@ -87,3 +87,46 @@ pub fn zsh_history_path() -> str needs { std.sys.Env } {
         .None => "${env_or("HOME")}/.zsh_history",
     }
 }
+
+fn is_descendant(path: str, root: str) -> bool {
+    path == root || (if root == "/" { path.starts_with("/") } else { path.starts_with("$root/") })
+}
+
+// Match both the logical path recorded by Zsh and its physical location.
+pub fn path_under(path: str, root: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 || root.len() == 0u64 { return false }
+    let normalized = std.path.normalize(path)
+    let base = std.path.normalize(root)
+    if is_descendant(normalized, base) { return true }
+    let physical = std.sys.Fs.resolve(path) ?? normalized
+    let resolved = std.sys.Fs.resolve(root) ?? base
+    if is_descendant(physical, resolved) { return true }
+    // Aliases on case-insensitive volumes can keep their original spelling.
+    // Compare only the ancestor at the root's depth, never fold case for deletion.
+    let depth = resolved.split("/").len()
+    let levels = physical.split("/").len()
+    if levels < depth { return false }
+    let root_stat = std.sys.Fs.stat(resolved) ?? return false
+    let id = root_stat.file_id() ?? return false
+    let ancestor = physical.clone()
+    for _ in depth..levels { ancestor = std.path.parent(ancestor) ?? return false }
+    let st = std.sys.Fs.stat(ancestor) ?? return false
+    let other = st.file_id() ?? return false
+    id == other
+}
+
+pub fn excluded_dir(config: SuggestConfig, cwd: str) -> bool needs { std.sys.Fs } {
+    for root in config.exclude_dirs {
+        if path_under(cwd, root) { return true }
+    }
+    false
+}
+
+// Scope decisions to one snapshot so config and symlink changes take effect on reload.
+pub fn excluded_cached(mut cache: Map<str, bool>, config: SuggestConfig, cwd: str) -> bool needs { std.sys.Fs } {
+    if config.exclude_dirs.len() == 0u64 { return false }
+    if cache.get_view(cwd) is .Some(hidden) { return hidden }
+    let hidden = excluded_dir(config, cwd)
+    cache.insert(cwd.clone(), hidden)
+    hidden
+}

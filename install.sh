@@ -22,11 +22,11 @@ api=${ISH_RELEASES_API:-https://api.github.com/repos/ivangsm/ish/releases/latest
 base=${ISH_DOWNLOAD_BASE:-https://github.com/ivangsm/ish/releases/download}
 
 if have curl; then
-    fetch() { curl -fsSL "$1"; }
-    download() { curl -fsSL -o "$2" "$1"; }
+    fetch() { curl -fsSL --max-time 30 "$1"; }
+    download() { curl -fsSL --max-time 30 -o "$2" "$1"; }
 elif have wget; then
-    fetch() { wget -qO- "$1"; }
-    download() { wget -qO "$2" "$1"; }
+    fetch() { wget -q -T 30 -O - "$1"; }
+    download() { wget -q -T 30 -O "$2" "$1"; }
 else
     fail "curl or wget is required"
 fi
@@ -99,6 +99,7 @@ asset="ish-${version}-${target}.tar.gz"
 url="$base/v${version}/$asset"
 sha_url="$url.sha256"
 
+[ ! -d "$install_dir/ish" ] || fail "install destination is a directory: $install_dir/ish"
 mkdir -p "$install_dir" || fail "cannot create $install_dir"
 tmp=$(mktemp -d "$install_dir/.ish-install.XXXXXX") || fail "cannot create temporary directory in $install_dir"
 cleanup() {
@@ -119,11 +120,29 @@ actual=$(sha_file "$tmp/$asset")
 
 mkdir -p "$tmp/unpack"
 tar -xzf "$tmp/$asset" -C "$tmp/unpack" ish || fail "cannot extract $asset"
-[ -f "$tmp/unpack/ish" ] || fail "archive is missing ish"
-got=$("$tmp/unpack/ish" version 2>/dev/null) || fail "downloaded binary is not executable"
+[ -f "$tmp/unpack/ish" ] && [ ! -L "$tmp/unpack/ish" ] || fail "archive ish is not a regular file"
+[ -x "$tmp/unpack/ish" ] || fail "downloaded binary is not executable"
+candidate_out="$tmp/candidate.out"
+"$tmp/unpack/ish" version >"$candidate_out" 2>/dev/null &
+candidate_pid=$!
+candidate_ticks=0
+while kill -0 "$candidate_pid" 2>/dev/null; do
+    if [ "$candidate_ticks" -ge 10 ]; then
+        kill -9 "$candidate_pid" 2>/dev/null || :
+        wait "$candidate_pid" 2>/dev/null || :
+        fail "downloaded binary version check timed out"
+    fi
+    sleep 1
+    candidate_ticks=$((candidate_ticks + 1))
+done
+if ! wait "$candidate_pid"; then
+    fail "downloaded binary is not executable"
+fi
+got=$(cat "$candidate_out")
 [ "$got" = "ish $version" ] || fail "downloaded binary version mismatch: $got"
 chmod 755 "$tmp/unpack/ish"
 mv -f "$tmp/unpack/ish" "$install_dir/ish" || fail "cannot install ish into $install_dir"
+[ -f "$install_dir/ish" ] && [ -x "$install_dir/ish" ] || fail "installed file is not executable: $install_dir/ish"
 
 printf 'installed ish %s to %s\n' "$version" "$install_dir/ish"
 case ":${PATH:-}:" in

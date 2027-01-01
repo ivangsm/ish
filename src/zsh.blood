@@ -12,18 +12,44 @@ zmodload zsh/mathfunc
 zmodload zsh/parameter
 zmodload zsh/system
 zmodload zsh/net/socket 2>/dev/null
-typeset -g __ISH_BIN=__ISH_BIN__
 if ! (( $+commands[ish] || $+functions[ish] || $+aliases[ish] )); then
   function ish { "$__ISH_BIN" "$@" }
 fi
-export ISH_SOCKET=__ISH_SOCKET__
-typeset -gi _ISH_PROMPT=__PROMPT__ _ISH_SUGGEST=__SUGGEST__ _ISH_HIGHLIGHT=__HIGHLIGHT__
+typeset -gi _ISH_PROMPT=__PROMPT__ _ISH_SUGGEST=__SUGGEST__ _ISH_HIGHLIGHT=__HIGHLIGHT__ _ISH_COMPLETE=__COMPLETE__
 typeset -gi _ISH_PRIVATE=${_ISH_PRIVATE:-__PRIVATE__} _ISH_SEQ=0 _ISH_FD=-1 _ISH_RETRY=0 _ISH_SKIP=0
 typeset -g _ish_prev='' _ISH_KEY='' _ISH_RESP='' _ISH_PENDING='' _ISH_GHOST=''
 typeset -gF _ISH_STARTED=0
 typeset -gi _ISH_ASYNC=__ASYNC__ _ISH_PROMPT_FD=-1
 typeset -ga _ISH_PROMPT_ARGS
 typeset -g _ISH_RENDER=''
+typeset -gi _ISH_HISTORY=__HISTORY__ _ISH_COLOR=__COLOR__ _ISH_CHOICE=0 _ISH_SKIP_VISIT=0 _ISH_EXCLUDED=0
+typeset -gx ISH_KEY_CONFLICTS=''
+_ish_is_private() { (( _ISH_PRIVATE || _ISH_EXCLUDED )) }
+
+_ish_check_directory() {
+  local root
+  _ISH_EXCLUDED=0
+  for root in "${_ISH_EXCLUDE[@]}"; do
+    if [[ $root == / || $PWD == "$root" || $PWD == "$root"/* || ${PWD:A} == "${root:A}" || ${PWD:A} == "${root:A}"/* ]]; then
+      _ISH_EXCLUDED=1
+      _ish_prev=''
+      break
+    fi
+  done
+  if _ish_is_private; then export ISH_SESSION_PRIVATE=1; else unset ISH_SESSION_PRIVATE; fi
+  return 0
+}
+_ish_check_directory
+
+_ish_chpwd() {
+  local previous=$_ISH_EXCLUDED
+  _ish_check_directory
+  if (( _ISH_SUGGEST && ! _ISH_SKIP_VISIT && ! previous )) && ! _ish_is_private; then
+    "$__ISH_BIN" dirs --visit "$PWD" >/dev/null 2>&1
+  fi
+  return 0
+}
+add-zsh-hook chpwd _ish_chpwd
 
 _ish_wake() {
   (( _ISH_SUGGEST || _ISH_HIGHLIGHT )) || return 0
@@ -31,7 +57,7 @@ _ish_wake() {
   _ISH_RETRY=$(( EPOCHSECONDS + 2 ))
   ( ISH_HISTFILE="${ISH_HISTFILE:-${HISTFILE:-$HOME/.zsh_history}}" "$__ISH_BIN" daemon --socket "$ISH_SOCKET" </dev/null >/dev/null 2>&1 &! )
 }
-if (( _ISH_SUGGEST || _ISH_HIGHLIGHT )) && { [[ ! -S $ISH_SOCKET ]] || ! "$__ISH_BIN" ping >/dev/null 2>&1; }; then
+if (( _ISH_SUGGEST || _ISH_HIGHLIGHT )) && { [[ ! -S $ISH_SOCKET ]] || ! "$__ISH_BIN" daemon ready >/dev/null; }; then
   _ish_wake
 fi
 
@@ -116,9 +142,10 @@ _ish_prompt_ready() {
 _ish_preexec() {
   _ISH_STARTED=$EPOCHREALTIME
   local cmd="$1" prev="$_ish_prev" skip=$_ISH_SKIP REPLY
+  _ISH_SKIP_VISIT=$skip
   _ISH_SKIP=0
   _ish_prev=''
-  (( _ISH_SUGGEST && ! _ISH_PRIVATE && ! skip )) || return 0
+  (( _ISH_SUGGEST && ! _ISH_PRIVATE && ! _ISH_EXCLUDED && ! skip )) || return 0
   [[ -n $cmd && $cmd != [' '$'\t']* && $cmd != ish-private* && ${#cmd} -le 8192 ]] || return 0
   # Keep only a lookup key. The daemon forgets contexts across policy changes.
   _ish_prev="$$-$EPOCHREALTIME-$RANDOM"
@@ -154,7 +181,7 @@ _ish_clear() {
 _ish_finish() {
   _ish_close
   _ish_clear
-  _ISH_KEY='' _ISH_RESP=''
+  _ISH_KEY='' _ISH_RESP='' _ISH_CHOICE=0
 }
 
 _ish_style() {
@@ -191,12 +218,12 @@ _ish_apply() {
       region_highlight+=("$s $e $style memo=ish")
     done
   fi
-  if (( _ISH_SUGGEST && ! _ISH_PRIVATE && CURSOR == ${#BUFFER} )) && [[ -z $POSTDISPLAY && -n ${fields[3]} ]]; then
+  if (( _ISH_SUGGEST && ! _ISH_PRIVATE && ! _ISH_EXCLUDED && CURSOR == ${#BUFFER} )) && [[ -z $POSTDISPLAY && -n ${fields[3]} ]]; then
     _ish_unescape "${fields[3]}"
     if [[ $REPLY == "$BUFFER"?* ]]; then
       _ISH_GHOST="${REPLY:${#BUFFER}}"
       POSTDISPLAY="$_ISH_GHOST"
-      region_highlight+=("${#BUFFER} $(( ${#BUFFER} + ${#_ISH_GHOST} )) fg=8 memo=ish")
+      region_highlight+=("${#BUFFER} $(( ${#BUFFER} + ${#_ISH_GHOST} )) fg=${_ISH_COLOR} memo=ish")
     fi
   fi
   return 0
@@ -227,7 +254,7 @@ _ish_ready() {
 
 _ish_zle_pre_redraw() {
   local REPLY
-  if (( _ISH_PRIVATE || ${#BUFFER} > 8192 )) || [[ -z $BUFFER || $BUFFER == [' '$'\t']* ]]; then
+  if (( _ISH_PRIVATE || _ISH_EXCLUDED || ${#BUFFER} > 8192 )) || [[ -z $BUFFER || $BUFFER == [' '$'\t']* ]]; then
     _ish_finish
     return 0
   fi
@@ -238,7 +265,7 @@ _ish_zle_pre_redraw() {
   fi
   # Keep one request in flight. Its completion schedules the newest buffer.
   if (( _ISH_FD >= 0 )); then _ish_clear; return 0; fi
-  _ish_finish
+  if [[ -n $_ISH_KEY ]]; then _ish_finish; fi
   [[ -S $ISH_SOCKET ]] || { _ish_wake; return 0; }
   _ISH_KEY=$key
   (( ++_ISH_SEQ ))
@@ -247,7 +274,7 @@ _ish_zle_pre_redraw() {
   _ish_escape "$PWD"; local ew=$REPLY
   zsocket "$ISH_SOCKET" 2>/dev/null || { _ish_wake; return 0; }
   _ISH_FD=$REPLY
-  local request="Z"$'\t'"$_ISH_SEQ"$'\t'"$eb"$'\t'"$ep"$'\t'"$ew"$'\n'
+  local request="Z"$'\t'"$_ISH_SEQ"$'\t'"$eb"$'\t'"$ep"$'\t'"$ew"$'\t'"$_ISH_CHOICE"$'\n'
   print -rn -u "$_ISH_FD" -- "$request" 2>/dev/null && zle -F -w "$_ISH_FD" _ish_ready || _ish_close
   return 0
 }
@@ -270,12 +297,33 @@ _ish_accept() {
   fi
 }
 
+_ish_cycle() {
+  if [[ -n $_ISH_GHOST && $_ISH_GHOST == "$POSTDISPLAY" ]] && (( CURSOR == ${#BUFFER} )); then
+    if [[ $WIDGET == _ish_next ]]; then (( ++_ISH_CHOICE )); else (( --_ISH_CHOICE )); fi
+    _ish_clear
+    _ISH_KEY='' _ISH_RESP=''
+    _ish_zle_pre_redraw
+    zle -R
+  else
+    zle "${_ISH_FALLBACK[$WIDGET]:-.undefined-key}"
+  fi
+  return 0
+}
+
+__WIDGETS__
+if ! (( $+commands[ish-jump] || $+functions[ish-jump] || $+aliases[ish-jump] )); then
+  function ish-jump { _ish_jump "$@" }
+fi
+if ! (( $+commands[z] || $+functions[z] || $+aliases[z] )); then
+  function z { _ish_jump "$@" }
+fi
+
 _ish_bind() {
   local key=$1 widget=$2 old
   old=$(bindkey "$key")
   old=${old##* }
   [[ $old == "$widget" ]] || _ISH_FALLBACK[$widget]=$old
-  zle -N "$widget" _ish_accept
+  zle -N "$widget" "${3:-_ish_accept}"
   bindkey "$key" "$widget"
 }
 
@@ -287,12 +335,13 @@ ish-private() {
     *) print -u2 'usage: ish-private on|off|status'; return 2 ;;
   esac
   _ish_prev=''
-  print -r -- "ish private=$_ISH_PRIVATE"
+  _ish_check_directory
+  print -r -- "ish private=$_ISH_PRIVATE excluded=$_ISH_EXCLUDED"
 }
 _ish_history_guard() {
   # zshaddhistory sees leading whitespace before HIST_REDUCE_BLANKS.
   _ISH_SKIP=0
-  if (( _ISH_PRIVATE )) || { (( _ISH_SUGGEST )) && [[ $1 == [' '$'\t']* ]]; }; then
+  if _ish_is_private || { (( _ISH_SUGGEST )) && [[ $1 == [' '$'\t']* ]]; }; then
     _ISH_SKIP=1
     _ish_prev=''
     return 1
@@ -319,6 +368,34 @@ if (( _ISH_SUGGEST )); then
   _ish_bind '^[[C' _ish_accept_right
   _ish_bind '^[OC' _ish_accept_application
   _ish_bind '^[f' _ish_accept_word
+  _ish_bind '^[n' _ish_next _ish_cycle
+  _ish_bind '^[p' _ish_previous _ish_cycle
+fi
+_ish_picker_bind() {
+  local key=$1 widget=$2 old
+  old=$(bindkey -- "$key" 2>/dev/null) || return 1
+  old=${old##* }
+  case "$old" in
+    undefined-key|self-insert|"$widget") ;;
+    history-incremental-search-backward|history-incremental-pattern-search-backward|history-search-backward|history-incremental-search-forward)
+      [[ $widget == _ish_fzf_history ]] || ISH_KEY_CONFLICTS+="$key=$old " ;;
+    *) ISH_KEY_CONFLICTS+="$key=$old " ;;
+  esac
+  zle -N "$widget"
+  bindkey -- "$key" "$widget"
+}
+
+if (( _ISH_COMPLETE || _ISH_HISTORY )); then
+  if (( ! $+commands[fzf] )); then
+    if (( _ISH_COMPLETE )); then
+      print -u2 'ish: complete.fzf is enabled but fzf is not on PATH'
+    else
+      print -u2 'ish: complete.history is enabled but fzf is not on PATH'
+    fi
+  else
+    if (( _ISH_COMPLETE )); then _ish_picker_bind "$_ISH_PICKER_BINDING" _ish_fzf_dir; fi
+    if (( _ISH_HISTORY )); then _ish_picker_bind '^R' _ish_fzf_history; fi
+  fi
 fi
 "#
     let script = template.replace("__PROMPT__", flag_digit(config.prompt.enabled))
@@ -326,8 +403,16 @@ fi
         .replace("__ASYNC__", flag_digit(config.prompt.async_prompt))
         .replace("__PRIVATE__", flag_digit(config.suggest.private_mode))
         .replace("__HIGHLIGHT__", flag_digit(config.highlight.enabled))
-    // Insert both paths as data, without applying template replacements to either.
-    let bin_parts = script.split("__ISH_BIN__")
-    let sock_parts = bin_parts[1].split("__ISH_SOCKET__")
-    "${bin_parts[0]}${zsh_single_quote(exe)}${sock_parts[0]}${zsh_single_quote(sock)}${sock_parts[1]}"
+        .replace("__COMPLETE__", flag_digit(config.complete.fzf))
+        .replace("__HISTORY__", flag_digit(config.complete.history))
+        .replace("__COLOR__", "${config.suggest.color}")
+        .replace("__WIDGETS__", zsh_widgets())
+    // Substitute only trusted template constants. Paths and keys are shell data.
+    let dirs: Vec<str> = Vec.new()
+    for dir in config.suggest.exclude_dirs { dirs.push(zsh_single_quote(dir)) }
+    let header = "typeset -g __ISH_BIN=${zsh_single_quote(exe)} _ISH_PICKER_BINDING=${zsh_single_quote(config.complete.key)}\n"
+    header.push("export ISH_SOCKET=${zsh_single_quote(sock)}\n")
+    header.push("typeset -ga _ISH_EXCLUDE=(${std.text.join(dirs, " ")})\n")
+    header.push(script)
+    header
 }
