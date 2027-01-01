@@ -53,18 +53,6 @@ fn zsh_escape(s: str, prompt_subst: bool) -> str {
     out2.replace("`", r#"\`"#)
 }
 
-fn paint(style: str, text: str, color: bool) -> str {
-    if !color {
-        return text.clone()
-    }
-    let out = "%{"
-    out.push(style)
-    out.push("%}")
-    out.push(text)
-    out.push("%{\x1b[0m%}")
-    out
-}
-
 fn paint_ansi(code: str, text: str, color: bool) -> str {
     if !color {
         return text.clone()
@@ -173,19 +161,19 @@ fn repo_display(cwd: str, max_depth: u64) -> Option<str> needs { std.sys.Fs } {
     Option.Some(out)
 }
 
-pub fn directory_segment(cfg: PromptConfig, input: PromptInput) -> str needs { std.sys.Fs } {
+pub fn directory_segment(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Fs } {
     let rel = home_relative(input.cwd, input.home)
-    let shown = if cfg.directory_style == "repo" {
-        match repo_display(input.cwd, cfg.dir_max_depth) {
+    let shown = if config.directory_style == "repo" {
+        match repo_display(input.cwd, config.dir_max_depth) {
             .Some(s) => s,
-            .None => trim_dir(rel, cfg.dir_max_depth),
+            .None => trim_dir(rel, config.dir_max_depth),
         }
-    } else if cfg.directory_style == "full" {
+    } else if config.directory_style == "full" {
         rel
     } else {
-        trim_dir(rel, cfg.dir_max_depth)
+        trim_dir(rel, config.dir_max_depth)
     }
-    paint_ansi(cfg.directory_color, zsh_escape(shown, input.prompt_subst), cfg.color)
+    paint_ansi(config.directory_color, zsh_escape(shown, input.prompt_subst), config.color)
 }
 
 pub fn GitInfo.parse_status(text: str) -> GitInfo {
@@ -379,7 +367,7 @@ fn cached_git_info(cwd: str, root: str, timeout_ms: u64, cache_ms: u64, status: 
     info
 }
 
-pub fn branch_segment(info: GitInfo, cfg: PromptConfig, prompt_subst: bool) -> str {
+pub fn branch_segment(info: GitInfo, config: PromptConfig, prompt_subst: bool) -> str {
     let label = if info.detached {
         if info.commit.len() >= 7u64 {
             "HEAD (${info.commit[0..7u64]})".clone()
@@ -392,15 +380,15 @@ pub fn branch_segment(info: GitInfo, cfg: PromptConfig, prompt_subst: bool) -> s
     if label.len() == 0u64 {
         return ""
     }
-    let painted = paint_ansi(cfg.branch_color, zsh_escape("${cfg.branch_icon}${label}", prompt_subst), cfg.color)
-    if cfg.branch_label.len() == 0u64 {
+    let painted = paint_ansi(config.branch_color, zsh_escape("${config.branch_icon}${label}", prompt_subst), config.color)
+    if config.branch_label.len() == 0u64 {
         painted
     } else {
-        "${zsh_escape(cfg.branch_label, prompt_subst)} $painted"
+        "${zsh_escape(config.branch_label, prompt_subst)} $painted"
     }
 }
 
-pub fn status_segment(info: GitInfo, cfg: PromptConfig, prompt_subst: bool) -> str {
+pub fn status_segment(info: GitInfo, config: PromptConfig, prompt_subst: bool) -> str {
     let marks = ""
     if info.conflicted > 0u64 || info.deleted > 0u64 {
         marks.push("✘")
@@ -423,7 +411,7 @@ pub fn status_segment(info: GitInfo, cfg: PromptConfig, prompt_subst: bool) -> s
     if marks.len() == 0u64 {
         return ""
     }
-    paint_ansi("1;31", zsh_escape("[$marks]", prompt_subst), cfg.color)
+    paint_ansi("1;31", zsh_escape("[$marks]", prompt_subst), config.color)
 }
 
 fn current_docker_context(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -452,70 +440,70 @@ fn current_docker_context(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     valpart[0..q2].clone()
 }
 
-pub fn docker_context_segment(cfg: PromptConfig, input: PromptInput) -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn docker_context_segment(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Env, std.sys.Fs } {
     let ctx = current_docker_context(input.home)
     if ctx.len() == 0u64 || ctx == "default" {
         return ""
     }
-    let painted = paint_ansi("1;34", zsh_escape("${cfg.docker_icon}${ctx}", input.prompt_subst), cfg.color)
-    if cfg.via_label.len() == 0u64 {
+    let painted = paint_ansi("1;34", zsh_escape("${config.docker_icon}${ctx}", input.prompt_subst), config.color)
+    if config.via_label.len() == 0u64 {
         painted
     } else {
-        "${zsh_escape(cfg.via_label, input.prompt_subst)} $painted"
+        "${zsh_escape(config.via_label, input.prompt_subst)} $painted"
     }
 }
 
-pub fn render(cfg: PromptConfig, input: PromptInput) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn render(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let parts: Vec<str> = Vec.new()
-    let tokens = cfg.format.split(" ")
+    let tokens = config.format.split(" ")
     let git: Option<GitInfo> = Option.None
     let git_loaded = false
-    let need_status = cfg.git_status && cfg.format.split(" ").contains("git_status")
+    let need_status = config.git_status && config.format.split(" ").contains("git_status")
     for tok in tokens {
         if tok == "directory" {
-            parts.push(directory_segment(cfg, input))
-        } else if tok == "git_branch" || (tok == "git_status" && cfg.git_status) {
+            parts.push(directory_segment(config, input))
+        } else if tok == "git_branch" || (tok == "git_status" && config.git_status) {
             if !git_loaded {
                 if find_repo_root(input.cwd) is .Some(root) {
-                    git = cached_git_info(input.cwd, root, cfg.git_timeout_ms, cfg.git_cache_ms, need_status)
+                    git = cached_git_info(input.cwd, root, config.git_timeout_ms, config.git_cache_ms, need_status)
                 } else if (std.sys.Env.var("GIT_DIR") ?? "").len() > 0u64 {
-                    git = if need_status { git_info(input.cwd, cfg.git_timeout_ms) } else { git_branch_info(input.cwd, cfg.git_timeout_ms) }
+                    git = if need_status { git_info(input.cwd, config.git_timeout_ms) } else { git_branch_info(input.cwd, config.git_timeout_ms) }
                 }
                 git_loaded = true
             }
             if git is .Some(info) {
                 if tok == "git_branch" {
-                    let s = branch_segment(info, cfg, input.prompt_subst)
+                    let s = branch_segment(info, config, input.prompt_subst)
                     if s.len() > 0u64 { parts.push(s) }
-                } else if cfg.git_status {
-                    let s = status_segment(info, cfg, input.prompt_subst)
+                } else if config.git_status {
+                    let s = status_segment(info, config, input.prompt_subst)
                     if s.len() > 0u64 { parts.push(s) }
                 }
             }
         } else if tok == "docker_context" {
-            let s = docker_context_segment(cfg, input)
+            let s = docker_context_segment(config, input)
             if s.len() > 0u64 { parts.push(s) }
         } else if tok == "tools" {
-            if cfg.tools_enabled {
-                let tools = detect_tools(cfg, input.cwd)
+            if config.tools_enabled {
+                let tools = detect_tools(config, input.cwd)
                 for tv in move tools {
-                    let painted = paint_ansi(tv.style, zsh_escape("${tv.icon}${tv.version}", input.prompt_subst), cfg.color)
-                    if cfg.via_label.len() == 0u64 {
+                    let painted = paint_ansi(tv.style, zsh_escape("${tv.icon}${tv.version}", input.prompt_subst), config.color)
+                    if config.via_label.len() == 0u64 {
                         parts.push(painted)
                     } else {
-                        parts.push("${zsh_escape(cfg.via_label, input.prompt_subst)} $painted")
+                        parts.push("${zsh_escape(config.via_label, input.prompt_subst)} $painted")
                     }
                 }
             }
         } else if tok == "duration" {
-            if input.duration_ms >= cfg.duration_min_ms && input.duration_ms > 0u64 {
+            if input.duration_ms >= config.duration_min_ms && input.duration_ms > 0u64 {
                 parts.push("${std.text.show(input.duration_ms)}ms")
             }
         } else if tok == "status" {
             if input.status != 0i64 {
                 let s = "✘ "
                 s.push(std.text.show(input.status))
-                parts.push(paint_ansi("1;31", zsh_escape(s, input.prompt_subst), cfg.color))
+                parts.push(paint_ansi("1;31", zsh_escape(s, input.prompt_subst), config.color))
             }
         }
     }
@@ -529,20 +517,20 @@ pub fn render(cfg: PromptConfig, input: PromptInput) -> str needs { std.sys.Proc
     let out = "\n"
     out.push(line)
     out.push("\n")
-    let arrow_color = if input.status == 0i64 { cfg.success_color.clone() } else { cfg.error_color.clone() }
-    out.push(paint_ansi(arrow_color, zsh_escape(cfg.character, input.prompt_subst), cfg.color))
+    let arrow_color = if input.status == 0i64 { config.success_color.clone() } else { config.error_color.clone() }
+    out.push(paint_ansi(arrow_color, zsh_escape(config.character, input.prompt_subst), config.color))
     out.push(" ")
     out
 }
 
 test "directory home relative and depth" {
     provide { std.sys.Fs.Empty } {
-        let cfg = PromptConfig {}
+        let config = PromptConfig {}
         let input = PromptInput { cwd: "/Users/ivan/Documents/ish", home: "/Users/ivan" }
-        let got = directory_segment(cfg, input)
+        let got = directory_segment(config, input)
         assert got.contains("~/Documents/ish")
         let deep = PromptInput { cwd: "/Users/ivan/a/b/c/d", home: "/Users/ivan" }
-        let got2 = directory_segment(cfg, deep)
+        let got2 = directory_segment(config, deep)
         assert got2.contains("…/b/c/d")
     }
 }

@@ -307,17 +307,6 @@ fn valid_ident(s: str) -> bool {
     true
 }
 
-fn is_upper_ident(s: str) -> bool {
-    if !valid_ident(s) { return false }
-    let bs: [u8] = s
-    let has_alpha = false
-    for b in bs {
-        if b >= 'a' && b <= 'z' { return false }
-        if b >= 'A' && b <= 'Z' { has_alpha = true }
-    }
-    has_alpha
-}
-
 fn has_special_value(s: str) -> bool {
     let bs: [u8] = s
     for b in bs {

@@ -55,10 +55,6 @@ pub struct Config {
     highlight: HighlightConfig = HighlightConfig {}
 }
 
-pub fn Config.default() -> Config {
-    Config {}
-}
-
 fn table_of(v: toml.Value, key: str) -> toml.Value {
     v.get_table(key) ?? toml.Value.Table { entries: [] }
 }
@@ -155,7 +151,7 @@ pub fn Config.parse(text: str) -> Config fails { std.Malformed } {
     let suggest = table_of(root, "suggest")
     let highlight = table_of(root, "highlight")
     if !valid_config(root, prompt, suggest, highlight) { fail std.Malformed { at: 0u64 } }
-    let defaults = Config.default()
+    let defaults = Config {}
     let theme = prompt.get_str("theme") ?? "default"
     let prompt_cfg = PromptConfig {
         enabled: prompt.get_bool("enabled") ?? defaults.prompt.enabled
@@ -204,49 +200,49 @@ pub fn Config.parse(text: str) -> Config fails { std.Malformed } {
     Config { prompt: prompt_cfg, suggest: suggest_cfg, highlight: highlight_cfg }
 }
 
-pub fn config_text(cfg: Config) -> str {
+pub fn config_text(config: Config) -> str {
     let out = ""
     out.push("[prompt]\n")
-    out.push("enabled = ${cfg.prompt.enabled}\n")
-    out.push("theme = ${toml_quote(cfg.prompt.theme)}\n")
-    out.push("format = ${toml_quote(cfg.prompt.format)}\n")
-    out.push("dir_max_depth = ${cfg.prompt.dir_max_depth}\n")
-    out.push("async = ${cfg.prompt.async_prompt}\n")
-    out.push("git_status = ${cfg.prompt.git_status}\n")
-    out.push("git_cache_ms = ${cfg.prompt.git_cache_ms}\n")
-    out.push("git_timeout_ms = ${cfg.prompt.git_timeout_ms}\n")
-    out.push("color = ${cfg.prompt.color}\n")
-    out.push("directory_style = ${toml_quote(cfg.prompt.directory_style)}\n")
-    out.push("branch_label = ${toml_quote(cfg.prompt.branch_label)}\n")
-    out.push("via_label = ${toml_quote(cfg.prompt.via_label)}\n")
-    out.push("branch_icon = ${toml_quote(cfg.prompt.branch_icon)}\n")
-    out.push("docker_icon = ${toml_quote(cfg.prompt.docker_icon)}\n")
-    out.push("dart_icon = ${toml_quote(cfg.prompt.dart_icon)}\n")
-    out.push("node_icon = ${toml_quote(cfg.prompt.node_icon)}\n")
-    out.push("python_icon = ${toml_quote(cfg.prompt.python_icon)}\n")
-    out.push("bun_icon = ${toml_quote(cfg.prompt.bun_icon)}\n")
-    out.push("swift_icon = ${toml_quote(cfg.prompt.swift_icon)}\n")
-    out.push("blood_icon = ${toml_quote(cfg.prompt.blood_icon)}\n")
-    out.push("tools = ${cfg.prompt.tools_enabled}\n")
-    out.push("tool_timeout_ms = ${cfg.prompt.tool_timeout_ms}\n")
-    out.push("tool_budget_ms = ${cfg.prompt.tool_budget_ms}\n")
-    out.push("tool_cache_ttl_secs = ${cfg.prompt.tool_cache_ttl_secs}\n")
-    out.push("duration_min_ms = ${cfg.prompt.duration_min_ms}\n")
-    out.push("character = ${toml_quote(cfg.prompt.character)}\n")
-    out.push("success_color = ${toml_quote(cfg.prompt.success_color)}\n")
-    out.push("error_color = ${toml_quote(cfg.prompt.error_color)}\n")
-    out.push("directory_color = ${toml_quote(cfg.prompt.directory_color)}\n")
-    out.push("branch_color = ${toml_quote(cfg.prompt.branch_color)}\n")
+    out.push("enabled = ${config.prompt.enabled}\n")
+    out.push("theme = ${toml_quote(config.prompt.theme)}\n")
+    out.push("format = ${toml_quote(config.prompt.format)}\n")
+    out.push("dir_max_depth = ${config.prompt.dir_max_depth}\n")
+    out.push("async = ${config.prompt.async_prompt}\n")
+    out.push("git_status = ${config.prompt.git_status}\n")
+    out.push("git_cache_ms = ${config.prompt.git_cache_ms}\n")
+    out.push("git_timeout_ms = ${config.prompt.git_timeout_ms}\n")
+    out.push("color = ${config.prompt.color}\n")
+    out.push("directory_style = ${toml_quote(config.prompt.directory_style)}\n")
+    out.push("branch_label = ${toml_quote(config.prompt.branch_label)}\n")
+    out.push("via_label = ${toml_quote(config.prompt.via_label)}\n")
+    out.push("branch_icon = ${toml_quote(config.prompt.branch_icon)}\n")
+    out.push("docker_icon = ${toml_quote(config.prompt.docker_icon)}\n")
+    out.push("dart_icon = ${toml_quote(config.prompt.dart_icon)}\n")
+    out.push("node_icon = ${toml_quote(config.prompt.node_icon)}\n")
+    out.push("python_icon = ${toml_quote(config.prompt.python_icon)}\n")
+    out.push("bun_icon = ${toml_quote(config.prompt.bun_icon)}\n")
+    out.push("swift_icon = ${toml_quote(config.prompt.swift_icon)}\n")
+    out.push("blood_icon = ${toml_quote(config.prompt.blood_icon)}\n")
+    out.push("tools = ${config.prompt.tools_enabled}\n")
+    out.push("tool_timeout_ms = ${config.prompt.tool_timeout_ms}\n")
+    out.push("tool_budget_ms = ${config.prompt.tool_budget_ms}\n")
+    out.push("tool_cache_ttl_secs = ${config.prompt.tool_cache_ttl_secs}\n")
+    out.push("duration_min_ms = ${config.prompt.duration_min_ms}\n")
+    out.push("character = ${toml_quote(config.prompt.character)}\n")
+    out.push("success_color = ${toml_quote(config.prompt.success_color)}\n")
+    out.push("error_color = ${toml_quote(config.prompt.error_color)}\n")
+    out.push("directory_color = ${toml_quote(config.prompt.directory_color)}\n")
+    out.push("branch_color = ${toml_quote(config.prompt.branch_color)}\n")
     out.push("[suggest]\n")
-    out.push("enabled = ${cfg.suggest.enabled}\n")
-    out.push("persist = ${cfg.suggest.persist}\n")
-    out.push("private_mode = ${cfg.suggest.private_mode}\n")
-    out.push("repository = ${cfg.suggest.repository}\n")
-    out.push("decay_days = ${cfg.suggest.decay_days}\n")
-    out.push("max_events = ${cfg.suggest.max_events}\n")
-    out.push("bootstrap_history = ${cfg.suggest.bootstrap_history}\n")
+    out.push("enabled = ${config.suggest.enabled}\n")
+    out.push("persist = ${config.suggest.persist}\n")
+    out.push("private_mode = ${config.suggest.private_mode}\n")
+    out.push("repository = ${config.suggest.repository}\n")
+    out.push("decay_days = ${config.suggest.decay_days}\n")
+    out.push("max_events = ${config.suggest.max_events}\n")
+    out.push("bootstrap_history = ${config.suggest.bootstrap_history}\n")
     out.push("[highlight]\n")
-    out.push("enabled = ${cfg.highlight.enabled}\n")
+    out.push("enabled = ${config.highlight.enabled}\n")
     out
 }
 
@@ -264,20 +260,20 @@ pub fn effective_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Std
     }
 }
 
-pub fn suggestions_active(cfg: SuggestConfig) -> bool {
-    cfg.enabled && !cfg.private_mode
+pub fn suggestions_active(config: SuggestConfig) -> bool {
+    config.enabled && !config.private_mode
 }
 
 pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if !std.sys.Fs.exists(path)? {
-        return Config.default()
+        return Config {}
     }
     let text = std.sys.Fs.read_text(path)?
     Config.parse(text)?
 }
 
 test "default config has defaults" {
-    let c = Config.default()
+    let c = Config {}
     assert c.prompt.enabled
     assert c.prompt.format == "directory git_branch git_status docker_context tools duration"
     assert c.suggest.enabled
@@ -295,8 +291,8 @@ test "parse partial toml keeps defaults" {
 
 
 test "config validates privacy options and roundtrips" {
-    let cfg = Config.parse(config_text(Config.default()))?
-    assert cfg.suggest.persist
+    let config = Config.parse(config_text(Config {}))?
+    assert config.suggest.persist
     for bad in ["[suggest", "[suggest]\nenabled = 1", "[suggest]\npersit = false", "[prompt]\nbranch_color = \"oops\""] {
         let parsed: Option<Config> = try Config.parse(bad)
         assert parsed.is_none()

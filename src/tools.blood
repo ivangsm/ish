@@ -53,7 +53,7 @@ fn binary_in_path(program: str) -> str needs { std.sys.Env, std.sys.Fs } {
         }
     }
     if program == "blood" {
-        let fallback = "${home_dir()}/.blood/bin/blood"
+        let fallback = "${env_or("HOME")}/.blood/bin/blood"
         if executable(fallback) { return std.path.resolve(fallback) ?? fallback }
     }
     ""
@@ -266,9 +266,9 @@ pub fn detect_tool_names(cwd: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-pub fn detect_tools(cfg: PromptConfig, cwd: str) -> Vec<ToolVersion> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn detect_tools(config: PromptConfig, cwd: str) -> Vec<ToolVersion> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let out: Vec<ToolVersion> = Vec.new()
-    if !cfg.tools_enabled {
+    if !config.tools_enabled {
         return out
     }
     let now = std.time.wall_ns() / 1000000000i64
@@ -278,25 +278,25 @@ pub fn detect_tools(cfg: PromptConfig, cwd: str) -> Vec<ToolVersion> needs { std
     let cfg_fp = config_fingerprint(cwd)
     for name in move names {
         let elapsed = timer.elapsed_ms()
-        if elapsed >= cfg.tool_budget_ms { break }
+        if elapsed >= config.tool_budget_ms { break }
         let fp = tool_fingerprint(name, cfg_fp)
         let spent = timer.elapsed_ms()
-        if spent >= cfg.tool_budget_ms { break }
-        let remaining = cfg.tool_budget_ms - spent
-        match probe_tool(name.clone(), std.num.min(cfg.tool_timeout_ms, remaining), cfg.tool_cache_ttl_secs, cwd, now, fp) {
+        if spent >= config.tool_budget_ms { break }
+        let remaining = config.tool_budget_ms - spent
+        match probe_tool(name.clone(), std.num.min(config.tool_timeout_ms, remaining), config.tool_cache_ttl_secs, cwd, now, fp) {
             .Some(v) => {
                 if name == "dart" {
-                    out.push(ToolVersion { name, version: v, icon: cfg.dart_icon.clone(), style: "1;34" })
+                    out.push(ToolVersion { name, version: v, icon: config.dart_icon.clone(), style: "1;34" })
                 } else if name == "node" {
-                    out.push(ToolVersion { name, version: v, icon: cfg.node_icon.clone(), style: "1;32" })
+                    out.push(ToolVersion { name, version: v, icon: config.node_icon.clone(), style: "1;32" })
                 } else if name == "python" {
-                    out.push(ToolVersion { name, version: v, icon: cfg.python_icon.clone(), style: "1;33" })
+                    out.push(ToolVersion { name, version: v, icon: config.python_icon.clone(), style: "1;33" })
                 } else if name == "blood" {
-                    out.push(ToolVersion { name, version: v, icon: cfg.blood_icon.clone(), style: "1;31" })
+                    out.push(ToolVersion { name, version: v, icon: config.blood_icon.clone(), style: "1;31" })
                 } else if name == "swift" {
-                    out.push(ToolVersion { name, version: v, icon: cfg.swift_icon.clone(), style: "1;36" })
+                    out.push(ToolVersion { name, version: v, icon: config.swift_icon.clone(), style: "1;36" })
                 } else {
-                    out.push(ToolVersion { name, version: v, icon: cfg.bun_icon.clone(), style: "1;36" })
+                    out.push(ToolVersion { name, version: v, icon: config.bun_icon.clone(), style: "1;36" })
                 }
             },
             .None => {},

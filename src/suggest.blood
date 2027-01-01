@@ -126,11 +126,6 @@ pub fn Model.record(mut m: Model, cmd_raw: str, ts: i64) {
     m.record_after(prev, cmd_raw, ts, "")
 }
 
-pub fn Model.record_in(mut m: Model, cmd_raw: str, ts: i64, cwd: str) {
-    let prev = m.prev.clone()
-    m.record_after(prev, cmd_raw, ts, cwd)
-}
-
 fn add_weight(mut table: Map<str, Map<u64, u64>>, key: str, id: u64, amount: u64) {
     let weights = table.remove(key) ?? Map.new<u64, u64>()
     let prior = weights.get_view(id) ?? 0u64
@@ -274,10 +269,6 @@ pub fn Model.transitions(m: Model) -> u64 {
         if m.trans.get_view(key) is .Some(weights) { total += weights.len() }
     }
     total
-}
-
-pub fn Model.last_command(m: Model) -> str {
-    m.prev.clone()
 }
 
 pub struct HistoryEvent {
@@ -465,18 +456,6 @@ pub fn bootstrap_from_zsh_history(path: str, max_events: u64) -> Vec<(i64, str)>
         i += 1u64
     }
     out
-}
-
-pub fn history_to_model(path: str, max_events: u64) -> Model needs { std.sys.Fs } {
-    let m = Model.new(max_events)
-    let entries = bootstrap_from_zsh_history(path, max_events)
-    let n = entries.len()
-    let start = if max_events > 0u64 && n > max_events { n - max_events } else { 0u64 }
-    for i in start..n {
-        let e = entries[i]
-        m.record(e.1, e.0)
-    }
-    m
 }
 
 pub fn load_combined_model(sc: SuggestConfig) -> Model needs { std.sys.Fs, std.sys.Env } {

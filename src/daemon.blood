@@ -4,7 +4,7 @@ pub struct DaemonState {
     contexts: Map<str, str> = Map.new<str, str>()
     repos: RepoCache = RepoCache.new()
     model: Model
-    cfg: Config
+    config: Config
     events_path: str
     shell: ShellPaths
     zle: ShellPaths
@@ -87,14 +87,14 @@ fn refresh_config(mut state: DaemonState, force: bool) needs { std.sys.Host } {
     if !force && raw == state.config_raw { return }
     state.config_raw = raw.clone()
     state.valid = true
-    let cfg = try { Config.parse(raw)? } catch { std.Malformed { .. } => {
+    let config = try { Config.parse(raw)? } catch { std.Malformed { .. } => {
         state.valid = false
         Config.safe()
     } }
     state.contexts = Map.new<str, str>()
     state.repos = RepoCache.new()
-    state.model = load_combined_model(cfg.suggest)
-    state.cfg = cfg
+    state.model = load_combined_model(config.suggest)
+    state.config = config
 }
 
 fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -116,8 +116,8 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
     if kind == "STOP" { return "OK\n" }
     if kind == "RELOAD" { return if state.valid { "OK\n" } else { "ERR invalid config, history disabled\n" } }
     if kind == "INFO" {
-        let sc = state.cfg.suggest
-        return "version=$VERSION valid=${state.valid} suggest=${suggestions_active(sc)} persist=${sc.persist && suggestions_active(sc)} highlight=${state.cfg.highlight.enabled} commands=${state.model.size()} dropped_replies=${state.dropped_replies}\n"
+        let sc = state.config.suggest
+        return "version=$VERSION valid=${state.valid} suggest=${suggestions_active(sc)} persist=${sc.persist && suggestions_active(sc)} highlight=${state.config.highlight.enabled} commands=${state.model.size()} dropped_replies=${state.dropped_replies}\n"
     }
     if kind == "S" {
         let seq = if parts.len() > 1u64 { parts[1].clone() } else { "0" }
@@ -129,9 +129,9 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         let cwd = unesc_field(parts[4])
         let now = now_secs()
         let text_out = ""
-        if suggestions_active(state.cfg.suggest) {
-            let root = state.repos.context(cwd, state.cfg.suggest.repository)
-            let sugg = state.model.suggest(prefix, prev, root, now, state.cfg.suggest.decay_days)
+        if suggestions_active(state.config.suggest) {
+            let root = state.repos.context(cwd, state.config.suggest.repository)
+            let sugg = state.model.suggest(prefix, prev, root, now, state.config.suggest.decay_days)
             text_out = match sugg {
                 .Some(s) => s,
                 .None => "",
@@ -148,9 +148,9 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         let prev = if kind == "Z" { state.contexts.get(parts[3]) ?? "" } else { unesc_field(parts[3]) }
         let cwd = unesc_field(parts[4])
         let now = now_secs()
-        let sugg_text = if suggestions_active(state.cfg.suggest) {
-            let root = state.repos.context(cwd, state.cfg.suggest.repository)
-            match state.model.suggest(text, prev, root, now, state.cfg.suggest.decay_days) {
+        let sugg_text = if suggestions_active(state.config.suggest) {
+            let root = state.repos.context(cwd, state.config.suggest.repository)
+            match state.model.suggest(text, prev, root, now, state.config.suggest.decay_days) {
                 .Some(s) => s,
                 .None => "",
             }
@@ -158,7 +158,7 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
             ""
         }
         let out = "HS\t$seq\t${esc_field(sugg_text)}"
-        if state.cfg.highlight.enabled {
+        if state.config.highlight.enabled {
             let spans = if kind == "Z" { highlight(text, cwd, state.zle) } else { highlight(text, cwd, state.shell) }
             if spans.len() > 0u64 { out.push("\t${format_spans(spans)}") }
         }
@@ -172,7 +172,7 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         }
         let text = unesc_field(parts[2])
         let cwd = unesc_field(parts[3])
-        if !state.cfg.highlight.enabled {
+        if !state.config.highlight.enabled {
             return "H\t$seq\n"
         }
         let spans = highlight(text, cwd, state.shell)
@@ -182,7 +182,7 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         return out
     }
     if kind == "R" || kind == "RZ" {
-        if !suggestions_active(state.cfg.suggest) || parts.len() < 4u64 {
+        if !suggestions_active(state.config.suggest) || parts.len() < 4u64 {
             return "OK\n"
         }
         if kind == "RZ" && parts.len() < 5u64 { return "ERR\n" }
@@ -192,12 +192,12 @@ fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, 
         if history_private(cmd) || cmd.len() > MAX_COMMAND_BYTES { return "OK\n" }
         let now = now_secs()
         let event = HistoryEvent { prev, cmd, cwd, ts: now }
-        if state.cfg.suggest.persist {
-            try { append_event_file(state.events_path, event, state.cfg.suggest.max_events)? } catch {
+        if state.config.suggest.persist {
+            try { append_event_file(state.events_path, event, state.config.suggest.max_events)? } catch {
                 std.sys.IoError { .. } => return "ERR\n",
             }
         }
-        let root = state.repos.context(event.cwd, state.cfg.suggest.repository)
+        let root = state.repos.context(event.cwd, state.config.suggest.repository)
         state.model.record_after(event.prev, event.cmd, now, root)
         if kind == "RZ" && parts[4].len() > 0u64 && parts[4].len() <= 128u64 {
             if state.contexts.len() >= 512u64 { state.contexts = Map.new<str, str>() }
@@ -244,10 +244,10 @@ pub fn daemon_run(socket: str) -> u8 needs { std.sys.Host } {
     }
     let state = DaemonState {
         model: Model.new(0u64)
-        cfg: Config.safe()
+        config: Config.safe()
         events_path: events_path()
-        shell: ShellPaths { home: home_dir(), path_env: env_or("PATH", "/usr/bin:/bin") }
-        zle: ShellPaths { home: home_dir(), path_env: "", resolve_in_zsh: true }
+        shell: ShellPaths { home: env_or("HOME"), path_env: env_or("PATH", "/usr/bin:/bin") }
+        zle: ShellPaths { home: env_or("HOME"), path_env: "", resolve_in_zsh: true }
         max_request: 32768u64
     }
     refresh_config(mut state, true)

@@ -1,37 +1,33 @@
 namespace ish
 
-pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+pub fn env_or(name: str, fallback: str = ".") -> str needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => v,
         .None => fallback,
     }
 }
 
-pub fn home_dir() -> str needs { std.sys.Env } {
-    env_or("HOME", ".")
-}
-
 pub fn config_dir() -> str needs { std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
     match xdg {
-        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${home_dir()}/.config/ish" },
-        .None => "${home_dir()}/.config/ish",
+        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${env_or("HOME")}/.config/ish" },
+        .None => "${env_or("HOME")}/.config/ish",
     }
 }
 
 pub fn data_dir() -> str needs { std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_DATA_HOME")
     match xdg {
-        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${home_dir()}/.local/share/ish" },
-        .None => "${home_dir()}/.local/share/ish",
+        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${env_or("HOME")}/.local/share/ish" },
+        .None => "${env_or("HOME")}/.local/share/ish",
     }
 }
 
 pub fn cache_dir() -> str needs { std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_CACHE_HOME")
     match xdg {
-        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${home_dir()}/.cache/ish" },
-        .None => "${home_dir()}/.cache/ish",
+        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${env_or("HOME")}/.cache/ish" },
+        .None => "${env_or("HOME")}/.cache/ish",
     }
 }
 
@@ -87,7 +83,7 @@ pub fn zsh_history_path() -> str needs { std.sys.Env } {
     }
     let hist = std.sys.Env.var("HISTFILE")
     match hist {
-        .Some(p) => if p.len() > 0u64 { p } else { "${home_dir()}/.zsh_history" },
-        .None => "${home_dir()}/.zsh_history",
+        .Some(p) => if p.len() > 0u64 { p } else { "${env_or("HOME")}/.zsh_history" },
+        .None => "${env_or("HOME")}/.zsh_history",
     }
 }

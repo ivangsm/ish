@@ -211,10 +211,6 @@ fn run_git(args: Vec<str>, cwd: str) -> Option<std.sys.Output> needs { std.sys.P
     }
 }
 
-pub fn plugin_dir_for(plugins_root: str, name: str) -> str {
-    "$plugins_root/$name"
-}
-
 fn normalized_url(url: str) -> str needs { std.sys.Fs } {
     // Existing local paths need a stable absolute origin; remote URLs stay literal.
     if url.contains("://") || url.contains(":") { return url.clone() }
@@ -235,7 +231,7 @@ fn tracked_source(path: str, source: str) -> bool needs { std.sys.Fs, std.sys.Pr
     (entry.stdout.starts_with("100644 blob ") || entry.stdout.starts_with("100755 blob ")) && entry.stdout.ends_with("\t$source\n")
 }
 
-fn prepare(spec: PluginSpec, plugins_root: str, pinned: str) -> Option<PluginLock> needs { std.sys.Fs, std.sys.Process } {
+fn prepare(spec: PluginSpec, plugins_root: str, pinned: str = "") -> Option<PluginLock> needs { std.sys.Fs, std.sys.Process } {
     if !valid_plugin_name(spec.name) || !valid_url(spec.url) || !valid_source(spec.source) || !valid_rev(spec.rev) { return Option.None }
     std.sys.Fs.make_dir_all(plugins_root) ?? return Option.None
     let root = std.path.resolve(plugins_root) ?? return Option.None
@@ -267,10 +263,6 @@ fn prepare(spec: PluginSpec, plugins_root: str, pinned: str) -> Option<PluginLoc
     let candidate = PluginLock { name: spec.name.clone(), path: final_dir.clone(), source: source.clone(), commit: commit.clone(), url: origin_url.clone() }
     if !plugin_verified(candidate) { return Option.None }
     Option.Some(PluginLock { name: spec.name.clone(), path: final_dir, source, commit, url: origin_url })
-}
-
-pub fn install(spec: PluginSpec, plugins_root: str) -> Option<PluginLock> needs { std.sys.Fs, std.sys.Process } {
-    prepare(spec, plugins_root, "")
 }
 
 fn auto_source(dest: str) -> str needs { std.sys.Fs } {
