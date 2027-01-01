@@ -91,9 +91,53 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-musl:
+    name: Package ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: Linux-x86_64-musl
+            blood_asset: linux-x86_64
+            musl_target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: Linux-aarch64-musl
+            blood_asset: linux-arm64
+            musl_target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.blood_asset }}.tar.gz"
+      - name: Build and test musl release on Alpine
+        env:
+          MUSL_TARGET: ${{ matrix.musl_target }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/blood.tar.gz:/tmp/blood.tar.gz:ro" \
+            -v "$RUNNER_TEMP/out:/out" \
+            -e BLOOD_VERSION \
+            -e BLOOD_CPU \
+            -e MUSL_TARGET \
+            -e PACKAGE_OUT=/out \
+            alpine:3.22 sh /src/.github/scripts/alpine-test.sh
+          test -f "$RUNNER_TEMP/out/ish-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz"
+          test -f "$RUNNER_TEMP/out/ish-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ish-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
-    needs: [prepare, build]
+    needs: [prepare, build, build-musl]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4

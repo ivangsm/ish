@@ -217,7 +217,8 @@ with tempfile.TemporaryDirectory(prefix='ish-init-', dir='/tmp') as tmp:
             time.sleep(.01)
         assert sock.exists() and rpc('P') == 'PONG', probe
         assert sock.parent.stat().st_mode & 0o777 == 0o700
-        assert 'version=1.0.0' in run('daemon', 'status')
+        expected_version = sp.check_output([binary, 'version'], text=True, timeout=4).strip().split()[-1]
+        assert f'version={expected_version}' in run('daemon', 'status')
         print('cold startup and socket migration passed')
     finally:
         if sock.exists():

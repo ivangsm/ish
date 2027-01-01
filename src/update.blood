@@ -1,0 +1,342 @@
+namespace ish
+
+const UPDATE_API_URL: str = "https://api.github.com/repos/ivangsm/ish/releases/latest"
+const UPDATE_DOWNLOAD_BASE: str = "https://github.com/ivangsm/ish/releases/download"
+
+@derive(Copy, Eq)
+pub struct SemVer {
+    major: u64
+    minor: u64
+    patch: u64
+}
+
+pub fn format_version(v: SemVer) -> str {
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+pub fn parse_version(raw: str) -> Option<SemVer> {
+    let text = if raw.starts_with("v") { raw[1u64..].clone() } else { raw.clone() }
+    let parts = text.split(".")
+    if parts.len() != 3u64 { return Option.None }
+    let major = std.num.parse_u64(parts[0].clone()) ?? return Option.None
+    let minor = std.num.parse_u64(parts[1].clone()) ?? return Option.None
+    let patch = std.num.parse_u64(parts[2].clone()) ?? return Option.None
+    Option.Some(SemVer { major, minor, patch })
+}
+
+pub fn version_newer(a: SemVer, b: SemVer) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    a.patch > b.patch
+}
+
+pub fn extract_tag(json: str) -> Option<str> {
+    let key = "\"tag_name\""
+    let idx = json.find(key) ?? return Option.None
+    let rest = json[idx + key.len()..]
+    let colon = rest.find(":") ?? return Option.None
+    let after = rest[colon + 1u64..]
+    let q1 = after.find("\"") ?? return Option.None
+    let valpart = after[q1 + 1u64..]
+    let q2 = valpart.find("\"") ?? return Option.None
+    Option.Some(valpart[0..q2].clone())
+}
+
+pub fn parse_checksum(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    let bytes: [u8] = trimmed
+    if bytes.len() < 64u64 { return Option.None }
+    for i in 0..64u64 {
+        let b = bytes[i]
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 102u8
+        let upper = b >= 65u8 && b <= 70u8
+        if !(digit || lower || upper) { return Option.None }
+    }
+    let head = trimmed[0..64u64].clone()
+    Option.Some(std.text.ascii_lower_str(head))
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+pub fn checksum_matches(data: [u8], checksum_text: str) -> bool {
+    match parse_checksum(checksum_text) {
+        .Some(expected) => sha256_hex(data) == expected,
+        .None => false,
+    }
+}
+
+pub fn target_name(os: std.os.Os, arch: std.os.CpuArch, musl: bool) -> Option<str> {
+    match os {
+        .MacOs => match arch {
+            .Aarch64 => Option.Some("Darwin-arm64"),
+            _ => Option.None,
+        },
+        .Linux => {
+            let a = match arch {
+                .X86_64 => "x86_64",
+                .Aarch64 => "aarch64",
+            }
+            let suffix = if musl { "-musl" } else { "" }
+            Option.Some("Linux-${a}${suffix}")
+        },
+        _ => Option.None,
+    }
+}
+
+fn dir_has_musl_loader(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.name.starts_with("ld-musl-") { return true }
+    }
+    false
+}
+
+pub fn host_uses_musl() -> bool needs { std.sys.Fs } {
+    if dir_has_musl_loader("/lib") { return true }
+    dir_has_musl_loader("/usr/lib")
+}
+
+fn platform_target() -> Option<str> needs { std.sys.Fs } {
+    target_name(std.os.target(), std.os.host_cpu(), host_uses_musl())
+}
+
+fn run_ok(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(cmd) ?? return Option.None
+    match out.status {
+        .Code { code } => if code == 0u8 { Option.Some(out) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+fn downloader_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("curl", .BinaryOnly).is_some() { return true }
+    std.sys.which("wget", .BinaryOnly).is_some()
+}
+
+fn fetch_text(url: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if std.sys.which("curl", .BinaryOnly).is_some() {
+        let cmd = std.sys.command("curl")
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        std.sys.arg(mut cmd, "-fsSL")
+        std.sys.arg(mut cmd, url)
+        let out = run_ok(cmd) ?? return Option.None
+        return Option.Some(out.stdout.clone())
+    }
+    if std.sys.which("wget", .BinaryOnly).is_some() {
+        let cmd = std.sys.command("wget")
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        std.sys.arg(mut cmd, "-qO-")
+        std.sys.arg(mut cmd, url)
+        let out = run_ok(cmd) ?? return Option.None
+        return Option.Some(out.stdout.clone())
+    }
+    Option.None
+}
+
+fn download_file(url: str, dest: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if std.sys.which("curl", .BinaryOnly).is_some() {
+        let cmd = std.sys.command("curl")
+        cmd.stdout = .Null
+        cmd.stderr = .Capture
+        std.sys.arg(mut cmd, "-fsSL")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, dest)
+        std.sys.arg(mut cmd, url)
+        return run_ok(cmd).is_some()
+    }
+    if std.sys.which("wget", .BinaryOnly).is_some() {
+        let cmd = std.sys.command("wget")
+        cmd.stdout = .Null
+        cmd.stderr = .Capture
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "-O")
+        std.sys.arg(mut cmd, dest)
+        std.sys.arg(mut cmd, url)
+        return run_ok(cmd).is_some()
+    }
+    false
+}
+
+fn extract_archive(archive: str, dest: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("tar")
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.arg(mut cmd, "-xzf")
+    std.sys.arg(mut cmd, archive)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dest)
+    std.sys.arg(mut cmd, "ish")
+    run_ok(cmd).is_some()
+}
+
+fn candidate_version_matches(path: str, version: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.arg(mut cmd, "version")
+    let out = run_ok(cmd) ?? return false
+    out.stdout.trim() == "ish $version"
+}
+
+fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn usage_update() -> u8 needs { std.sys.Stdio } {
+    let _ = say("ish: usage: ish update [--check] [--version X] [--force]\n")
+    2u8
+}
+
+pub fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let check_only = false
+    let force = false
+    let requested = ""
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--check" {
+            check_only = true
+            i = i + 1u64
+            continue
+        }
+        if a == "--force" {
+            force = true
+            i = i + 1u64
+            continue
+        }
+        if a == "--version" {
+            if i + 1u64 >= args.len() { return usage_update() }
+            requested = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("--version=") && a.len() > 10u64 {
+            requested = a[10u64..].clone()
+            i = i + 1u64
+            continue
+        }
+        return usage_update()
+    }
+    if check_only && requested.len() > 0u64 { return usage_update() }
+    if !downloader_available() { return fail_msg("update", "curl or wget is required") }
+    let target = platform_target() ?? return fail_msg("update", "unsupported platform")
+    let current = parse_version(VERSION) ?? return fail_msg("update", "invalid built-in version")
+
+    let desired_tag = ""
+    if requested.len() > 0u64 {
+        let req = parse_version(requested) ?? return fail_msg("update", "invalid version '$requested' (expected X.Y.Z)")
+        desired_tag = "v${format_version(req)}"
+    } else {
+        let api = env_or("ISH_RELEASES_API", UPDATE_API_URL)
+        let json = fetch_text(api) ?? return fail_msg("update", "cannot fetch latest release from $api")
+        desired_tag = extract_tag(json) ?? return fail_msg("update", "cannot parse latest release from $api")
+    }
+    let desired = parse_version(desired_tag) ?? return fail_msg("update", "invalid release tag '$desired_tag'")
+    let version = format_version(desired)
+    let current_version = format_version(current)
+
+    if check_only {
+        if version_newer(desired, current) {
+            let _ = say("update available: $current_version -> $version\n")
+        } else {
+            let _ = say("up to date: $current_version\n")
+        }
+        return 0u8
+    }
+    if requested.len() == 0u64 {
+        if !force && !version_newer(desired, current) {
+            let _ = say("up to date: $current_version\n")
+            return 0u8
+        }
+    } else if !force && version == current_version {
+        let _ = say("up to date: $current_version\n")
+        return 0u8
+    }
+
+    let base = env_or("ISH_DOWNLOAD_BASE", UPDATE_DOWNLOAD_BASE)
+    let asset = "ish-${version}-${target}.tar.gz"
+    let url = "$base/v${version}/$asset"
+    let sha_url = "$url.sha256"
+    let raw_exe = std.sys.Process.self_path() ?? return fail_msg("update", "cannot locate executable")
+    let exe = std.sys.Fs.resolve(raw_exe) ?? raw_exe.clone()
+    let dir = std.path.parent(exe) ?? "."
+    let staging = "$dir/.ish-update-${std.sys.Process.pid()}-${std.time.wall_ns()}"
+    let made = try { std.sys.Fs.create_dir_mode(staging, 448u32)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return fail_msg("update", "cannot create staging directory in $dir") }
+    defer cleanup_dir(staging)
+    let archive = "$staging/$asset"
+    if !download_file(url, archive) { return fail_msg("update", "cannot download $url") }
+    let checksum_text = fetch_text(sha_url) ?? return fail_msg("update", "cannot download $sha_url")
+    let data = std.sys.Fs.read(archive) ?? return fail_msg("update", "cannot read downloaded archive")
+    if !checksum_matches(data, checksum_text) { return fail_msg("update", "checksum mismatch for $asset") }
+    let unpack = "$staging/unpack"
+    let unpack_made = try { std.sys.Fs.create_dir_mode(unpack, 448u32)?; true } catch { std.sys.IoError { .. } => false }
+    if !unpack_made { return fail_msg("update", "cannot prepare extraction directory") }
+    if !extract_archive(archive, unpack) { return fail_msg("update", "cannot extract $asset") }
+    let candidate = "$unpack/ish"
+    if !candidate_version_matches(candidate, version) {
+        return fail_msg("update", "downloaded binary failed version check")
+    }
+    let renamed = try { std.sys.Fs.rename(candidate, exe)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed { return fail_msg("update", "cannot replace $exe") }
+    let sock = socket_path()
+    if daemon_ping(sock) { let _ = daemon_rpc(sock, "STOP") }
+    if version == current_version {
+        let _ = say("reinstalled $version\n")
+    } else {
+        let _ = say("updated $current_version -> $version\n")
+    }
+    0u8
+}
+
+test "parse semantic versions" {
+    match parse_version("v1.2.3") {
+        .Some(v) => {
+            assert v.major == 1u64
+            assert v.minor == 2u64
+            assert v.patch == 3u64
+        },
+        .None => assert false,
+    }
+    assert parse_version("1.2").is_none()
+    assert parse_version("1.2.x").is_none()
+    assert parse_version("1.2.3.4").is_none()
+    assert format_version(SemVer { major: 10u64, minor: 20u64, patch: 30u64 }) == "10.20.30"
+    assert version_newer(SemVer { major: 1u64, minor: 0u64, patch: 1u64 }, SemVer { major: 1u64, minor: 0u64, patch: 0u64 })
+    assert version_newer(SemVer { major: 2u64, minor: 0u64, patch: 0u64 }, SemVer { major: 1u64, minor: 9u64, patch: 9u64 })
+    assert !version_newer(SemVer { major: 1u64, minor: 0u64, patch: 0u64 }, SemVer { major: 1u64, minor: 0u64, patch: 0u64 })
+}
+
+test "extract release tag" {
+    let json = "{\n  \"url\": \"x\",\n  \"tag_name\": \"v1.2.3\",\n  \"name\": \"ish 1.2.3\"\n}\n"
+    assert extract_tag(json) == Option.Some("v1.2.3")
+    assert extract_tag("{\"tag_name\": 1}").is_none()
+    assert extract_tag("{}").is_none()
+}
+
+test "verify sha256 checksums" {
+    let data: [u8] = "abc"
+    let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  ish-1.0.0-Linux-x86_64.tar.gz\n"
+    assert checksum_matches(data, good)
+    let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  file"
+    assert checksum_matches(data, upper)
+    let bad = "0000000000000000000000000000000000000000000000000000000000000000  file"
+    assert !checksum_matches(data, bad)
+    assert !checksum_matches(data, "short")
+    assert !checksum_matches(data, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  file")
+}
+
+test "target names map platforms" {
+    assert target_name(std.os.Os.Linux, std.os.CpuArch.X86_64, false) == Option.Some("Linux-x86_64")
+    assert target_name(std.os.Os.Linux, std.os.CpuArch.Aarch64, false) == Option.Some("Linux-aarch64")
+    assert target_name(std.os.Os.Linux, std.os.CpuArch.X86_64, true) == Option.Some("Linux-x86_64-musl")
+    assert target_name(std.os.Os.Linux, std.os.CpuArch.Aarch64, true) == Option.Some("Linux-aarch64-musl")
+    assert target_name(std.os.Os.MacOs, std.os.CpuArch.Aarch64, false) == Option.Some("Darwin-arm64")
+    assert target_name(std.os.Os.MacOs, std.os.CpuArch.X86_64, false) == Option.None
+    assert target_name(std.os.Os.Windows, std.os.CpuArch.X86_64, false) == Option.None
+}

@@ -1,6 +1,6 @@
 namespace ish
 
-const VERSION: str = "1.0.0"
+const VERSION: str = "1.1.0"
 
 fn say(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
@@ -57,6 +57,9 @@ fn run_cli() -> u8 needs { std.sys.Host } {
     if cmd == "doctor" {
         return cmd_doctor()
     }
+    if cmd == "update" {
+        return cmd_update(args)
+    }
     if cmd == "config" {
         return cmd_config(args)
     }
@@ -86,6 +89,7 @@ fn print_help() -> () needs { std.sys.Stdio } {
     let _ = say("  daemon reload|stop|status\n")
     let _ = say("  history clean [--apply] | benchmark [--runs N]\n")
     let _ = say("  stats | doctor | config show|init|check\n")
+    let _ = say("  update [--check] [--version X] [--force]\n")
     let _ = say("  Zsh: ish-private on|off|status, Right accepts, Alt+F accepts a word\n")
 }
 
@@ -315,7 +319,7 @@ fn cmd_highlight(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if !cfg.highlight.enabled {
         if say("\n") { 0u8 } else { 1u8 }
     } else {
-        let spans = highlight(line, cwd, ShellPaths { home: home_dir(), path_env: env_or("PATH", "/usr/bin:/bin") })
+        let spans = highlight(line, cwd, ShellPaths { home: env_or("HOME"), path_env: env_or("PATH", "/usr/bin:/bin") })
         if say("${spans_to_zsh(spans)}\n") { 0u8 } else { 1u8 }
     }
 }

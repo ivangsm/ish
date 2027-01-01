@@ -5,7 +5,7 @@ set -eu
 : "${BLOOD_VERSION:?set BLOOD_VERSION}"
 : "${MUSL_TARGET:?set MUSL_TARGET to an *-unknown-linux-musl triple}"
 
-apk add --no-cache clang gcc musl-dev make git zsh python3 file gcompat libc6-compat >/dev/null
+apk add --no-cache clang gcc musl-dev make git zsh python3 file gcompat libc6-compat curl ca-certificates >/dev/null
 mkdir -p /opt/blood
 tar -xzf /tmp/blood.tar.gz -C /opt/blood
 # Blood invokes clang with -B/usr/lib and -L/usr/lib for musl targets. Alpine keeps
@@ -26,5 +26,12 @@ make integration
 file ish
 file ish | grep -q "statically linked"
 test "$(./ish version | awk '{print $2}')" = "$VERSION"
-make package
-test -f "dist/ish-${VERSION}-$(uname -s)-$(uname -m).tar.gz"
+musl_target="$(uname -s)-$(uname -m)-musl"
+archive="dist/ish-${VERSION}-${musl_target}.tar.gz"
+make package TARGET="$musl_target"
+test -f "$archive"
+(cd dist && sha256sum -c "$(basename "$archive").sha256")
+if [ -n "${PACKAGE_OUT:-}" ]; then
+    mkdir -p "$PACKAGE_OUT"
+    cp "$archive" "$archive.sha256" "$PACKAGE_OUT/"
+fi
