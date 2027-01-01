@@ -1,6 +1,6 @@
 namespace ish
 
-const VERSION: str = "1.1.0"
+const VERSION: str = "1.1.1"
 
 fn say(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
