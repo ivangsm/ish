@@ -4,6 +4,7 @@ pub struct PromptConfig {
     enabled: bool = true
     theme: str = "default"
     format: str = "directory git_branch git_status docker_context tools duration"
+    docker_context: str = "auto"
     dir_max_depth: u64 = 3
     async_prompt: bool = false
     git_status: bool = true
@@ -98,6 +99,10 @@ fn valid_config(root: toml.Value, prompt: toml.Value, suggest: toml.Value, highl
                 "enabled" => prompt.get_bool("enabled").is_some(),
                 "theme" => prompt.get_str("theme").is_some(),
                 "format" => prompt.get_str("format").is_some(),
+                "docker_context" => {
+                    let context = prompt.get_str("docker_context") ?? ""
+                    context == "auto" || context == "always" || context == "never"
+                },
                 "dir_max_depth" => if field.value is .Int { v } { v >= 1i64 && v <= 50i64 } else { false },
                 "async" => prompt.get_bool("async").is_some(),
                 "git_status" => prompt.get_bool("git_status").is_some(),
@@ -189,6 +194,7 @@ pub fn Config.parse(text: str) -> Config fails { std.Malformed } {
         enabled: prompt.get_bool("enabled") ?? defaults.prompt.enabled
         theme: prompt.get_str("theme") ?? defaults.prompt.theme
         format: prompt.get_str("format") ?? if theme == "minimal" { "directory git_branch duration" } else { defaults.prompt.format }
+        docker_context: prompt.get_str("docker_context") ?? defaults.prompt.docker_context
         dir_max_depth: (prompt.get_int("dir_max_depth") ?? 3i64).to_u64()
         async_prompt: prompt.get_bool("async") ?? false
         git_status: prompt.get_bool("git_status") ?? defaults.prompt.git_status
@@ -254,6 +260,7 @@ pub fn config_text(config: Config) -> str {
     out.push("enabled = ${config.prompt.enabled}\n")
     out.push("theme = ${toml_quote(config.prompt.theme)}\n")
     out.push("format = ${toml_quote(config.prompt.format)}\n")
+    out.push("docker_context = ${toml_quote(config.prompt.docker_context)}\n")
     out.push("dir_max_depth = ${config.prompt.dir_max_depth}\n")
     out.push("async = ${config.prompt.async_prompt}\n")
     out.push("git_status = ${config.prompt.git_status}\n")
@@ -334,6 +341,7 @@ test "default config has defaults" {
     let c = Config {}
     assert c.prompt.enabled
     assert c.prompt.format == "directory git_branch git_status docker_context tools duration"
+    assert c.prompt.docker_context == "auto"
     assert c.suggest.enabled
     assert c.highlight.enabled
     assert !c.complete.fzf
@@ -347,6 +355,25 @@ test "parse partial toml keeps defaults" {
     assert c.prompt.enabled
     assert c.suggest.decay_days == 30u64
     assert c.highlight.enabled
+}
+
+test "docker context modes validate, parse, and roundtrip" {
+    let default = Config.parse("[prompt]\nformat = \"directory\"\n")?
+    assert default.prompt.docker_context == "auto"
+    let default_roundtrip = Config.parse(config_text(Config {}))?
+    assert default_roundtrip.prompt.docker_context == "auto"
+
+    for mode in ["auto", "always", "never"] {
+        let parsed = Config.parse("[prompt]\ndocker_context = \"$mode\"\n")?
+        assert parsed.prompt.docker_context == mode
+        let roundtrip = Config.parse(config_text(parsed))?
+        assert roundtrip.prompt.docker_context == mode
+    }
+
+    for invalid in ["true", "1", "\"sometimes\"", "\"\"", "\"AUTO\""] {
+        let parsed: Option<Config> = try Config.parse("[prompt]\ndocker_context = $invalid\n")
+        assert parsed.is_none()
+    }
 }
 
 

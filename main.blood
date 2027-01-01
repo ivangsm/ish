@@ -1,6 +1,6 @@
 namespace ish
 
-const VERSION: str = "1.2.0"
+const VERSION: str = "1.3.0"
 
 fn say(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
@@ -118,7 +118,12 @@ fn cmd_prompt(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let cfg = effective_config()
     let st_raw = flag_value(args, "--status", "0")
     let status = std.num.parse_i64(st_raw) ?? 0i64
-    let cwd = flag_value(args, "--cwd", env_or("PWD", "."))
+    let raw_cwd = flag_value(args, "--cwd", env_or("PWD", "."))
+    let cwd = if raw_cwd.starts_with("/") {
+        raw_cwd
+    } else {
+        std.sys.Fs.resolve(raw_cwd) ?? raw_cwd
+    }
     let home = env_or("HOME", "")
     let ps_raw = flag_value(args, "--prompt-subst", "off")
     let prompt_subst = ps_raw == "on" || ps_raw == "1" || ps_raw == "true"
@@ -408,7 +413,7 @@ fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Host } {
             let _ = say("ish: $path already exists (not overwritten)\n")
             return 1u8
         }
-        let content = "# ish — run ish config show for all effective settings\n[prompt]\ntheme = \"default\"\n\n[suggest]\nenabled = true\npersist = true\nbootstrap_history = true\nprivate_mode = false\n\n[highlight]\nenabled = true\n\n# [complete]\n# fzf = true\n# history = true\n# key = \"^[c\"\n"
+        let content = "# ish — run ish config show for all effective settings\n[prompt]\ntheme = \"default\"\ndocker_context = \"auto\"\n\n[suggest]\nenabled = true\npersist = true\nbootstrap_history = true\nprivate_mode = false\n\n[highlight]\nenabled = true\n\n# [complete]\n# fzf = true\n# history = true\n# key = \"^[c\"\n"
         let res = try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { kind, .. } => {
             let _ = say("ish: cannot write $path: $kind\n")
             false

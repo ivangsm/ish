@@ -133,8 +133,7 @@ fn find_repo_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
     Option.None
 }
 
-fn repo_display(cwd: str, max_depth: u64) -> Option<str> needs { std.sys.Fs } {
-    let root = find_repo_root(cwd) ?? return Option.None
+fn repo_display_in_root(cwd: str, root: str, max_depth: u64) -> Option<str> {
     let root_name = basename_of(root)
     if cwd == root {
         return Option.Some(root_name)
@@ -161,12 +160,16 @@ fn repo_display(cwd: str, max_depth: u64) -> Option<str> needs { std.sys.Fs } {
     Option.Some(out)
 }
 
-pub fn directory_segment(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Fs } {
+fn directory_segment_with_root(config: PromptConfig, input: PromptInput, root: Option<str>) -> str {
     let rel = home_relative(input.cwd, input.home)
     let shown = if config.directory_style == "repo" {
-        match repo_display(input.cwd, config.dir_max_depth) {
-            .Some(s) => s,
-            .None => trim_dir(rel, config.dir_max_depth),
+        if root is .Some(root_dir) {
+            match repo_display_in_root(input.cwd, root_dir, config.dir_max_depth) {
+                .Some(s) => s,
+                .None => trim_dir(rel, config.dir_max_depth),
+            }
+        } else {
+            trim_dir(rel, config.dir_max_depth)
         }
     } else if config.directory_style == "full" {
         rel
@@ -174,6 +177,15 @@ pub fn directory_segment(config: PromptConfig, input: PromptInput) -> str needs 
         trim_dir(rel, config.dir_max_depth)
     }
     paint_ansi(config.directory_color, zsh_escape(shown, input.prompt_subst), config.color)
+}
+
+pub fn directory_segment(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Fs } {
+    let root: Option<str> = if config.directory_style == "repo" {
+        find_repo_root(input.cwd)
+    } else {
+        Option.None
+    }
+    directory_segment_with_root(config, input, root)
 }
 
 pub fn GitInfo.parse_status(text: str) -> GitInfo {
@@ -414,6 +426,32 @@ pub fn status_segment(info: GitInfo, config: PromptConfig, prompt_subst: bool) -
     paint_ansi("1;31", zsh_escape("[$marks]", prompt_subst), config.color)
 }
 
+fn parse_docker_context_json(text: str) -> str {
+    let root = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => return "" }
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "currentContext" {
+                return match values[i] {
+                    .Str { value } => value.clone(),
+                    _ => "",
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn docker_config_context(home: str) -> str needs { std.sys.Fs } {
+    if home.len() == 0u64 {
+        return ""
+    }
+    let text = try { std.sys.Fs.read_text("$home/.docker/config.json")? } catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    parse_docker_context_json(text)
+}
+
 fn current_docker_context(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     match std.sys.Env.var("DOCKER_CONTEXT") {
         .Some(v) => if v.len() > 0u64 {
@@ -421,50 +459,109 @@ fn current_docker_context(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
         },
         .None => {},
     }
-    if home.len() == 0u64 {
-        return ""
-    }
-    let path = "$home/.docker/config.json"
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return ""
-    }
-    let text = std.sys.Fs.read_text(path) ?? return ""
-    let key = "\"currentContext\""
-    let idx = text.find(key) ?? return ""
-    let rest = text[idx + key.len()..]
-    let colon = rest.find(":") ?? return ""
-    let after = rest[colon + 1u64..]
-    let q1 = after.find("\"") ?? return ""
-    let valpart = after[q1 + 1u64..]
-    let q2 = valpart.find("\"") ?? return ""
-    valpart[0..q2].clone()
+    docker_config_context(home)
 }
 
-pub fn docker_context_segment(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Env, std.sys.Fs } {
-    let ctx = current_docker_context(input.home)
+fn docker_indicators_in_ancestors(cwd: str, repo_root: Option<str>) -> bool needs { std.sys.Fs } {
+    if repo_root is .Some(root) {
+        if cwd == root {
+            return false
+        }
+        let dir = std.path.parent(cwd) ?? return false
+        while dir.len() > 0u64 {
+            if scan_dir(dir, true).has_docker {
+                return true
+            }
+            if dir == root {
+                return false
+            }
+            let parent = std.path.parent(dir) ?? return false
+            if parent == dir {
+                return false
+            }
+            dir = parent
+        }
+    }
+    false
+}
+
+fn docker_segment_for_context(config: PromptConfig, ctx: str, prompt_subst: bool) -> str {
     if ctx.len() == 0u64 || ctx == "default" {
         return ""
     }
-    let painted = paint_ansi("1;34", zsh_escape("${config.docker_icon}${ctx}", input.prompt_subst), config.color)
+    let painted = paint_ansi("1;34", zsh_escape("${config.docker_icon}${ctx}", prompt_subst), config.color)
     if config.via_label.len() == 0u64 {
         painted
     } else {
-        "${zsh_escape(config.via_label, input.prompt_subst)} $painted"
+        "${zsh_escape(config.via_label, prompt_subst)} $painted"
     }
+}
+
+fn docker_context_segment_resolved(config: PromptConfig, input: PromptInput, current_has_docker: bool, repo_root: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if config.docker_context == "never" {
+        return ""
+    }
+    if config.docker_context == "auto" && !current_has_docker {
+        if !docker_indicators_in_ancestors(input.cwd, repo_root) {
+            return ""
+        }
+    }
+    let ctx = current_docker_context(input.home)
+    docker_segment_for_context(config, ctx, input.prompt_subst)
+}
+
+pub fn docker_context_segment(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Env, std.sys.Fs } {
+    if config.docker_context == "never" {
+        return ""
+    }
+    if config.docker_context == "always" {
+        return docker_context_segment_resolved(config, input, false, Option.None)
+    }
+    let scan = scan_dir(input.cwd, true)
+    let root: Option<str> = if scan.has_docker {
+        Option.None
+    } else {
+        find_repo_root(input.cwd)
+    }
+    docker_context_segment_resolved(config, input, scan.has_docker, root)
 }
 
 pub fn render(config: PromptConfig, input: PromptInput) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let parts: Vec<str> = Vec.new()
     let tokens = config.format.split(" ")
+    let has_docker_token = tokens.contains("docker_context")
+    let has_tools_token = tokens.contains("tools")
+    let need_status = config.git_status && tokens.contains("git_status")
+    let docker_auto = has_docker_token && config.docker_context == "auto"
+    let shared_tools = has_tools_token && config.tools_enabled && docker_auto
+    let current_scan = if docker_auto { scan_dir(input.cwd, true) } else { DirIndicators {} }
+    let tool_names: Vec<str> = if shared_tools {
+        tool_names_from_indicators(current_scan)
+    } else {
+        Vec.new()
+    }
+    let repo_root_loaded = false
+    let repo_root: Option<str> = Option.None
     let git: Option<GitInfo> = Option.None
     let git_loaded = false
-    let need_status = config.git_status && config.format.split(" ").contains("git_status")
     for tok in tokens {
         if tok == "directory" {
-            parts.push(directory_segment(config, input))
+            if config.directory_style == "repo" {
+                if !repo_root_loaded {
+                    repo_root = find_repo_root(input.cwd)
+                    repo_root_loaded = true
+                }
+                parts.push(directory_segment_with_root(config, input, repo_root))
+            } else {
+                parts.push(directory_segment(config, input))
+            }
         } else if tok == "git_branch" || (tok == "git_status" && config.git_status) {
             if !git_loaded {
-                if find_repo_root(input.cwd) is .Some(root) {
+                if !repo_root_loaded {
+                    repo_root = find_repo_root(input.cwd)
+                    repo_root_loaded = true
+                }
+                if repo_root is .Some(root) {
                     git = cached_git_info(input.cwd, root, config.git_timeout_ms, config.git_cache_ms, need_status)
                 } else if (std.sys.Env.var("GIT_DIR") ?? "").len() > 0u64 {
                     git = if need_status { git_info(input.cwd, config.git_timeout_ms) } else { git_branch_info(input.cwd, config.git_timeout_ms) }
@@ -481,11 +578,24 @@ pub fn render(config: PromptConfig, input: PromptInput) -> str needs { std.sys.P
                 }
             }
         } else if tok == "docker_context" {
-            let s = docker_context_segment(config, input)
-            if s.len() > 0u64 { parts.push(s) }
+            if config.docker_context == "always" {
+                let s = docker_context_segment(config, input)
+                if s.len() > 0u64 { parts.push(s) }
+            } else if config.docker_context == "auto" {
+                if !current_scan.has_docker && !repo_root_loaded {
+                    repo_root = find_repo_root(input.cwd)
+                    repo_root_loaded = true
+                }
+                let s = docker_context_segment_resolved(config, input, current_scan.has_docker, repo_root)
+                if s.len() > 0u64 { parts.push(s) }
+            }
         } else if tok == "tools" {
             if config.tools_enabled {
-                let tools = detect_tools(config, input.cwd)
+                let tools = if shared_tools {
+                    detect_tools_named(config, input.cwd, tool_names)
+                } else {
+                    detect_tools(config, input.cwd)
+                }
                 for tv in move tools {
                     let painted = paint_ansi(tv.style, zsh_escape("${tv.icon}${tv.version}", input.prompt_subst), config.color)
                     if config.via_label.len() == 0u64 {
@@ -574,4 +684,16 @@ test "parse deleted file porcelain v2" {
     assert info.deleted == 1u64
     assert info.modified == 0u64
     assert info.staged == 0u64
+}
+
+test "parse docker context from root json field" {
+    assert parse_docker_context_json("{\"currentContext\":\"orbstack\"}") == "orbstack"
+    assert parse_docker_context_json("{\n  \"currentContext\": \"a\\\"b\\\\c\"\n}") == "a\"b\\c"
+    assert parse_docker_context_json("{\"nested\":{\"currentContext\":\"evil\"}}") == ""
+    assert parse_docker_context_json("{\"currentContext\":{\"nested\":\"evil\"}}") == ""
+    assert parse_docker_context_json("{\"currentContext\":\"\"}") == ""
+    assert parse_docker_context_json("{\"currentContext\":1}") == ""
+    assert parse_docker_context_json("[]") == ""
+    assert parse_docker_context_json("{") == ""
+    assert parse_docker_context_json("") == ""
 }

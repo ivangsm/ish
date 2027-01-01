@@ -9,17 +9,17 @@ ish brings a Git-aware prompt, history search, ranked suggestions, directory nav
 Download and inspect the installer, then run it to install the latest version in `~/.local/bin`.
 
 ```sh
-curl -fsSLo install-ish.sh https://raw.githubusercontent.com/ivangsm/ish/v1.2.0/install.sh
+curl -fsSLo install-ish.sh https://raw.githubusercontent.com/ivangsm/ish/v1.3.0/install.sh
 less install-ish.sh
 sh install-ish.sh
 ```
 
-The installer supports macOS arm64 and Linux x86_64 or aarch64 with glibc or musl. It requires curl or wget, tar, and sha256sum or shasum. Set `ISH_INSTALL_DIR` to choose the executable directory or `ISH_VERSION=1.2.0` to pin a release. It checks the published archive checksum and the extracted executable's reported version before replacing the installed file. The archive and checksum come from the same release. Use only trusted distribution servers.
+The installer supports macOS arm64 and Linux x86_64 or aarch64 with glibc or musl. It requires curl or wget, tar, and sha256sum or shasum. Set `ISH_INSTALL_DIR` to choose the executable directory or `ISH_VERSION=1.3.0` to pin a release. It checks the published archive checksum and the extracted executable's reported version before replacing the installed file. The archive and checksum come from the same release. Use only trusted distribution servers.
 
 ```sh
 ish update --check
 ish update
-ish update --version 1.2.0
+ish update --version 1.3.0
 ish update --rollback
 ```
 
@@ -92,6 +92,7 @@ Run `ish config init` to create a minimal TOML file without overwriting an exist
 [prompt]
 theme = "ocean"
 format = "directory git_branch git_status docker_context tools duration"
+docker_context = "auto"
 async = true
 duration_min_ms = 2000
 character = "❯"
@@ -122,9 +123,10 @@ history = false
 - Set `complete.fzf = true` for the directory picker and `complete.history = true` for history search. Both are optional and tested with fzf 0.77.0. Set `complete.key` using Zsh bindkey notation. The history widget starts with your current text, searches the current Git repository or directory, and inserts the selection without running it. Reopen Zsh to apply bindings.
 - `suggest.color` is the Zsh foreground color index (0–255) of the unaccepted suggestion. Use Alt+N and Alt+P to cycle before accepting.
 - Available themes are `default`, `minimal`, `ocean`, and `plain`. Explicit settings override the theme. Colors use numeric ANSI SGR parameters. Add `status` to the format to show the numeric exit code.
+- `docker_context` is `auto` by default: Docker appears only when the current directory has a valid Docker project marker, or when it is inside a Git repository and a marker exists in that directory or an ancestor through the repository root, and the active context is non-empty and not `default`. `always` preserves v1.2.0 behavior, showing any active non-empty context other than `default` regardless of directory. `never` hides Docker without querying the context, Docker configuration, or project markers. `DOCKER_CONTEXT` takes precedence over `currentContext` in `~/.docker/config.json`. Valid markers are regular files named `Dockerfile`, `Dockerfile.*`, `*.Dockerfile`, `docker-compose.yml`, `docker-compose.yaml`, `docker-compose.*.yml`, `docker-compose.*.yaml`, `compose.yml`, `compose.yaml`, `compose.*.yml`, `compose.*.yaml`, or `.devcontainer/devcontainer.json`; wildcard portions must be non-empty, and directories with these names do not count.
 - `async = true` displays the directory and duration first, then sends the complete prompt to ZLE through a background pipe. Results for finished lines are discarded. This is disabled by default. Suggestions and highlighting always use ZLE events.
 - `git_cache_ms = 0` requests current Git data. Try 300 in slow repositories. Unstaged changes may take that long to appear. Changes to the index, HEAD, and local references invalidate the cache. Linked worktrees and certain Git environments query Git directly. Remove `git_status` from the format to show only the branch.
-- Dart, Node, Python, Bun, Swift, and Blood versions are detected from files in the current directory. Executables on PATH, including mise shims, are respected. `tool_timeout_ms` limits each probe and `tool_budget_ms` limits their shared time budget. Filesystem reads have their own latency.
+- Dart, Node, Python, Bun, Swift, and Blood versions are detected only from valid regular files (or symlinks to regular files) in the current directory; `node_modules` must be a directory. Executables on PATH, including mise shims, are respected. `tool_timeout_ms` limits each probe and `tool_budget_ms` limits their shared time budget. Filesystem reads have their own latency.
 - `repository = true` groups subdirectories by Git root. Outside Git, or when disabled, the current directory is used. Run `ish daemon reload` after creating or removing a Git root to invalidate cached paths.
 
 ## History and privacy

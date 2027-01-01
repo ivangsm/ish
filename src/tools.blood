@@ -7,6 +7,17 @@ pub struct ToolVersion {
     style: str
 }
 
+@derive(Copy)
+pub struct DirIndicators {
+    has_blood: bool = false
+    has_dart: bool = false
+    has_node: bool = false
+    has_python: bool = false
+    has_bun: bool = false
+    has_swift: bool = false
+    has_docker: bool = false
+}
+
 @overflow(wrap)
 fn fnv1a64(s: str) -> u64 {
     let bs: [u8] = s
@@ -229,56 +240,140 @@ fn probe_tool(tool: str, timeout_ms: u64, ttl: u64, cwd: str, now: i64, fp: str)
     Option.Some(version)
 }
 
-pub fn detect_tool_names(cwd: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = Vec.new()
-    let entries = try { std.sys.Fs.list(cwd)? } catch { std.sys.IoError { .. } => return out }
-    let has_dart = false
-    let has_node = false
-    let has_python = false
-    let has_bun = false
-    let has_swift = false
-    let has_blood = false
+fn has_extension(name: str, ext: str) -> bool {
+    name.len() > ext.len() && name.ends_with(ext)
+}
+
+fn has_nonempty_middle(name: str, prefix: str, suffix: str) -> bool {
+    name.len() > prefix.len() + suffix.len() && name.starts_with(prefix) && name.ends_with(suffix)
+}
+
+fn is_docker_file_name(name: str) -> bool {
+    name == "Dockerfile"
+        || (name.starts_with("Dockerfile.") && name.len() > "Dockerfile.".len())
+        || has_extension(name, ".Dockerfile")
+        || name == "docker-compose.yml"
+        || name == "docker-compose.yaml"
+        || has_nonempty_middle(name, "docker-compose.", ".yml")
+        || has_nonempty_middle(name, "docker-compose.", ".yaml")
+        || name == "compose.yml"
+        || name == "compose.yaml"
+        || has_nonempty_middle(name, "compose.", ".yml")
+        || has_nonempty_middle(name, "compose.", ".yaml")
+}
+
+fn file_indicators(name: str, scan_docker: bool) -> DirIndicators {
+    let docker = if scan_docker { is_docker_file_name(name) } else { false }
+    DirIndicators {
+        has_blood: has_extension(name, ".blood"),
+        has_dart: name == "pubspec.yaml" || name == "pubspec.yml" || has_extension(name, ".dart"),
+        has_node: name == "package.json"
+            || has_extension(name, ".js")
+            || has_extension(name, ".ts")
+            || has_extension(name, ".mjs")
+            || has_extension(name, ".cjs")
+            || has_extension(name, ".jsx")
+            || has_extension(name, ".tsx"),
+        has_python: name == "pyproject.toml"
+            || name == "requirements.txt"
+            || name == ".python-version"
+            || name == "Pipfile"
+            || has_extension(name, ".py"),
+        has_bun: name == "bun.lock" || name == "bun.lockb" || name == "bunfig.toml",
+        has_swift: name == "Package.swift" || has_extension(name, ".swift"),
+        has_docker: docker,
+    }
+}
+
+fn has_file_indicator(ind: DirIndicators) -> bool {
+    ind.has_blood || ind.has_dart || ind.has_node || ind.has_python || ind.has_bun || ind.has_swift || ind.has_docker
+}
+
+fn resolved_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let target = std.sys.Fs.resolve(path) ?? return Option.None
+    let st = try { std.sys.Fs.stat(target)? } catch { std.sys.IoError { .. } => return Option.None }
+    Option.Some(st.kind)
+}
+
+fn path_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind == .File {
+        return true
+    }
+    st.kind == .Symlink && resolved_kind(path) is .Some(.File)
+}
+
+fn scan_entry_is_dir(kind: std.sys.FileKind, target_kind: Option<std.sys.FileKind>) -> bool {
+    kind == .Dir || (kind == .Symlink && target_kind is .Some(.Dir))
+}
+
+fn scan_entry_is_file(kind: std.sys.FileKind, target_kind: Option<std.sys.FileKind>) -> bool {
+    kind == .File || (kind == .Symlink && target_kind is .Some(.File))
+}
+
+fn scan_dir(dir: str, scan_docker: bool) -> DirIndicators needs { std.sys.Fs } {
+    let out = DirIndicators {}
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
     for e in entries {
         let name = e.name
-        if name.ends_with(".dart") || name == "pubspec.yaml" || name == "pubspec.yml" {
-            has_dart = true
+        let indicators = file_indicators(name, scan_docker)
+        let is_node_modules = name == "node_modules"
+        let is_devcontainer = scan_docker && name == ".devcontainer"
+        let is_candidate = has_file_indicator(indicators) || is_node_modules || is_devcontainer
+        let target_kind = if e.kind == .Symlink && is_candidate {
+            resolved_kind("$dir/$name")
+        } else {
+            Option.None<std.sys.FileKind>
         }
-        if name == "bun.lockb" || name == "bun.lock" || name == "bunfig.toml" {
-            has_bun = true
+        let is_file = scan_entry_is_file(e.kind, target_kind)
+        let is_dir = scan_entry_is_dir(e.kind, target_kind)
+        if is_file {
+            out.has_blood = out.has_blood || indicators.has_blood
+            out.has_dart = out.has_dart || indicators.has_dart
+            out.has_node = out.has_node || indicators.has_node
+            out.has_python = out.has_python || indicators.has_python
+            out.has_bun = out.has_bun || indicators.has_bun
+            out.has_swift = out.has_swift || indicators.has_swift
+            out.has_docker = out.has_docker || indicators.has_docker
         }
-        if name.ends_with(".js") || name.ends_with(".ts") || name.ends_with(".mjs") || name.ends_with(".cjs") || name.ends_with(".jsx") || name.ends_with(".tsx") || name == "package.json" || name == "node_modules" {
-            has_node = true
+        if is_node_modules && is_dir {
+            out.has_node = true
         }
-        if name.ends_with(".py") || name == "pyproject.toml" || name == "requirements.txt" || name == ".python-version" || name == "Pipfile" {
-            has_python = true
-        }
-        if name.ends_with(".blood") || name == "package.blood" { has_blood = true }
-        if name.ends_with(".swift") || name == "Package.swift" {
-            has_swift = true
+        if is_devcontainer && is_dir && path_is_regular_file("$dir/.devcontainer/devcontainer.json") {
+            out.has_docker = true
         }
     }
-    if has_dart { out.push("dart") }
-    if has_bun { out.push("bun") }
-    if has_node && !has_bun { out.push("node") }
-    if has_python { out.push("python") }
-    if has_swift { out.push("swift") }
-    if has_blood { out.push("blood") }
     out
 }
 
-pub fn detect_tools(config: PromptConfig, cwd: str) -> Vec<ToolVersion> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn tool_names_from_indicators(ind: DirIndicators) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if ind.has_dart { out.push("dart") }
+    if ind.has_bun { out.push("bun") }
+    if ind.has_node && !ind.has_bun { out.push("node") }
+    if ind.has_python { out.push("python") }
+    if ind.has_swift { out.push("swift") }
+    if ind.has_blood { out.push("blood") }
+    out
+}
+
+pub fn detect_tool_names(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    tool_names_from_indicators(scan_dir(cwd, false))
+}
+
+fn detect_tools_named(config: PromptConfig, cwd: str, names: Vec<str>) -> Vec<ToolVersion> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let out: Vec<ToolVersion> = Vec.new()
     if !config.tools_enabled {
         return out
     }
     let now = std.time.wall_ns() / 1000000000i64
-    let names = detect_tool_names(cwd)
     if names.len() == 0u64 { return out }
     let timer = std.time.Timer.start()
     let cfg_fp = config_fingerprint(cwd)
-    for name in move names {
+    for name in names {
         let elapsed = timer.elapsed_ms()
         if elapsed >= config.tool_budget_ms { break }
+        let name = name.clone()
         let fp = tool_fingerprint(name, cfg_fp)
         let spent = timer.elapsed_ms()
         if spent >= config.tool_budget_ms { break }
@@ -305,6 +400,14 @@ pub fn detect_tools(config: PromptConfig, cwd: str) -> Vec<ToolVersion> needs { 
     out
 }
 
+pub fn detect_tools(config: PromptConfig, cwd: str) -> Vec<ToolVersion> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !config.tools_enabled {
+        return Vec.new()
+    }
+    let names = detect_tool_names(cwd)
+    detect_tools_named(config, cwd, names)
+}
+
 test "normalize versions" {
     assert normalize_version("Dart SDK version: 3.14.3 (stable) (Tue Dec 8 2026) on macos_arm64") == "v3.14.3"
     assert normalize_version("v26.15.1") == "v26.15.1"
@@ -318,3 +421,133 @@ test "tool cache keys distinguish directories and programs" {
     assert fnv1a64("node\x1f/project-a") != fnv1a64("node\x1f/project-b")
     assert fnv1a64("node\x1f/project-a") != fnv1a64("python\x1f/project-a")
 }
+
+test "tool indicators classify filenames and preserve priority" {
+    assert file_indicators(".blood", true).has_blood == false
+    assert file_indicators(".dart", true).has_dart == false
+    assert file_indicators(".js", true).has_node == false
+    assert file_indicators(".py", true).has_python == false
+    assert file_indicators(".swift", true).has_swift == false
+    assert file_indicators("main.blood", true).has_blood
+    assert file_indicators("package.blood", true).has_blood
+    assert file_indicators("pubspec.yaml", true).has_dart
+    assert file_indicators("lib.dart", true).has_dart
+    assert file_indicators("package.json", true).has_node
+    assert file_indicators("app.tsx", true).has_node
+    assert file_indicators(".python-version", true).has_python
+    assert file_indicators("requirements.txt", true).has_python
+    assert file_indicators("bun.lockb", true).has_bun
+    assert file_indicators("Package.swift", true).has_swift
+    assert !file_indicators("Dockerfile", false).has_docker
+    assert file_indicators("Dockerfile", true).has_docker
+    let names = tool_names_from_indicators(DirIndicators {
+        has_dart: true,
+        has_node: true,
+        has_python: true,
+        has_bun: true,
+        has_swift: true,
+        has_blood: true,
+        has_docker: true,
+    })
+    assert names.len() == 5u64
+    assert names[0] == "dart"
+    assert names[1] == "bun"
+    assert names[2] == "python"
+    assert names[3] == "swift"
+    assert names[4] == "blood"
+    let node_names = tool_names_from_indicators(DirIndicators { has_node: true })
+    assert node_names.len() == 1u64
+    assert node_names[0] == "node"
+}
+
+test "docker filename indicators reject empty suffixes and prefixes" {
+    assert is_docker_file_name("Dockerfile")
+    assert is_docker_file_name("Dockerfile.dev")
+    assert is_docker_file_name("api.Dockerfile")
+    assert is_docker_file_name("docker-compose.yml")
+    assert is_docker_file_name("docker-compose.yaml")
+    assert is_docker_file_name("docker-compose.dev.yml")
+    assert is_docker_file_name("docker-compose.dev.yaml")
+    assert is_docker_file_name("compose.yml")
+    assert is_docker_file_name("compose.yaml")
+    assert is_docker_file_name("compose.dev.yml")
+    assert is_docker_file_name("compose.dev.yaml")
+    assert !is_docker_file_name("Dockerfile.")
+    assert !is_docker_file_name(".Dockerfile")
+    assert !is_docker_file_name("docker-compose..yml")
+    assert !is_docker_file_name("compose..yaml")
+    assert !is_docker_file_name(".dockerignore")
+    assert !is_docker_file_name("Dockerfileish")
+}
+
+test "directory scanning uses regular files and explicit directory markers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        let root = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+
+        let dirs_only = "$root/dirs-only"
+        std.sys.Fs.make_dir_all("$dirs_only/.blood")?
+        std.sys.Fs.make_dir_all("$dirs_only/example.blood")?
+        std.sys.Fs.make_dir_all("$dirs_only/Dockerfile")?
+        std.sys.Fs.make_dir_all("$dirs_only/compose.yaml")?
+        std.sys.Fs.make_dir_all("$dirs_only/.devcontainer")?
+        std.sys.write_text("$dirs_only/.dockerignore", "")?
+        std.sys.Fs.make_dir_all("$dirs_only/.docker")?
+        std.sys.Fs.make_dir_all("$dirs_only/.orbstack")?
+        let dir_ind = scan_dir(dirs_only, true)
+        assert !dir_ind.has_blood
+        assert !dir_ind.has_node
+        assert !dir_ind.has_docker
+
+        let ext_only = "$root/ext-only"
+        std.sys.Fs.make_dir_all(ext_only)?
+        std.sys.write_text("$ext_only/.blood", "")?
+        std.sys.write_text("$ext_only/.py", "")?
+        std.sys.write_text("$ext_only/.js", "")?
+        let ext_ind = scan_dir(ext_only, true)
+        assert !ext_ind.has_blood
+        assert !ext_ind.has_python
+        assert !ext_ind.has_node
+
+        let code = "$root/code"
+        std.sys.Fs.make_dir_all(code)?
+        std.sys.write_text("$code/package.blood", "")?
+        std.sys.write_text("$code/main.blood", "")?
+        std.sys.write_text("$code/pubspec.yml", "")?
+        std.sys.write_text("$code/worker.ts", "")?
+        std.sys.write_text("$code/pyproject.toml", "")?
+        std.sys.write_text("$code/bunfig.toml", "")?
+        std.sys.write_text("$code/Package.swift", "")?
+        let code_ind = scan_dir(code, true)
+        assert code_ind.has_blood
+        assert code_ind.has_dart
+        assert code_ind.has_node
+        assert code_ind.has_python
+        assert code_ind.has_bun
+        assert code_ind.has_swift
+
+        let node_file = "$root/node-file"
+        std.sys.Fs.make_dir_all(node_file)?
+        std.sys.write_text("$node_file/node_modules", "")?
+        assert !scan_dir(node_file, true).has_node
+        let node_dir = "$root/node-dir"
+        std.sys.Fs.make_dir_all("$node_dir/node_modules")?
+        assert scan_dir(node_dir, true).has_node
+
+        let docker_dir = "$root/docker"
+        std.sys.Fs.make_dir_all("$docker_dir/.devcontainer")?
+        std.sys.write_text("$docker_dir/Dockerfile", "")?
+        std.sys.write_text("$docker_dir/Dockerfile.prod", "")?
+        std.sys.write_text("$docker_dir/worker.Dockerfile", "")?
+        std.sys.write_text("$docker_dir/docker-compose.yml", "")?
+        std.sys.write_text("$docker_dir/docker-compose.api.yaml", "")?
+        std.sys.write_text("$docker_dir/compose.yml", "")?
+        std.sys.write_text("$docker_dir/compose.api.yaml", "")?
+        std.sys.write_text("$docker_dir/.devcontainer/devcontainer.json", "{}")?
+        assert scan_dir(docker_dir, true).has_docker
+        assert !scan_dir(docker_dir, false).has_docker
+    }
+}
+
+// Inline tests cannot create symlinks without the package FFI capability; the integration layer must cover those fixtures.

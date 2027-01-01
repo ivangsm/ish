@@ -175,11 +175,13 @@ with tempfile.TemporaryDirectory(prefix='ish-', dir='/tmp') as tmp:
         cfg.unlink()
         run('daemon','reload')
         cfg.write_text('[prompt]\nasync=true\nformat="directory docker_context"\n')
+        (home/'Dockerfile').write_text('')
         env['DOCKER_CONTEXT'] = 'ASYNC'
         assert rpc(f'R\t\techo alternate\t{home}') == 'OK'
         for _ in range(2):
             assert rpc(f'R\t\techo alpha beta\t{home}') == 'OK'
         interactive()
+        (home/'Dockerfile').unlink()
         cfg.unlink(missing_ok=True)
         print(run('benchmark','--runs','15'))
         (home/'history').write_text(''.join(f'git diff branch_{i:05d}\n' for i in range(50000)))

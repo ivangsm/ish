@@ -23,6 +23,7 @@ test: check
 
 integration: ish
 	zsh -f tests/prompt.zsh "$(CURDIR)/ish"
+	python3 tests/context.py "$(CURDIR)/ish"
 	zsh -f tests/plugins.zsh "$(CURDIR)/ish"
 	python3 tests/session.py "$(CURDIR)/ish"
 	python3 tests/dirs.py "$(CURDIR)/ish"
