@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_CPU: generic
+
+jobs:
+  linux-glibc:
+    name: Linux glibc (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            blood_asset: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            blood_asset: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl clang file git make python3 zsh
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.blood_asset }}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Test glibc build
+        run: |
+          test "$(blood --version | awk '{print $2}')" = "$BLOOD_VERSION"
+          VERSION=$(awk -F'"' '/version:/ {print $2; exit}' package.blood)
+          make test
+          make integration
+          file ish
+          file ish | grep -q "dynamically linked"
+          ldd ish | grep -q "libc.so.6"
+          test "$(./ish version | awk '{print $2}')" = "$VERSION"
+          make package
+          archive="dist/ish-${VERSION}-$(uname -s)-$(uname -m).tar.gz"
+          test -f "$archive"
+          (cd dist && sha256sum -c "$(basename "$archive").sha256")
+
+  linux-musl:
+    name: Linux musl (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            blood_asset: linux-x86_64
+            musl_target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            blood_asset: linux-arm64
+            musl_target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.blood_asset }}.tar.gz"
+      - name: Test musl build on Alpine
+        env:
+          MUSL_TARGET: ${{ matrix.musl_target }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/blood.tar.gz:/tmp/blood.tar.gz:ro" \
+            -e BLOOD_VERSION \
+            -e BLOOD_CPU \
+            -e MUSL_TARGET \
+            alpine:3.22 sh /src/.github/scripts/alpine-test.sh
+
+  macos-arm64:
+    name: macOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Test macOS build
+        run: |
+          test "$(blood --version | awk '{print $2}')" = "$BLOOD_VERSION"
+          VERSION=$(awk -F'"' '/version:/ {print $2; exit}' package.blood)
+          make test
+          make integration
+          file ish | grep -q "Mach-O"
+          test "$(./ish version | awk '{print $2}')" = "$VERSION"
+          make package
+          archive="dist/ish-${VERSION}-$(uname -s)-$(uname -m).tar.gz"
+          test -f "$archive"
+          (cd dist && shasum -a 256 -c "$(basename "$archive").sha256")

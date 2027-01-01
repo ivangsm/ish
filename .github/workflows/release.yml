@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_CPU: generic
+
+jobs:
+  prepare:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag, package.blood, and main.blood versions
+        id: version
+        run: |
+          version=$(awk -F'"' '/version:/ {print $2; exit}' package.blood)
+          test -n "$version"
+          const=$(sed -n 's/^const VERSION: str = "\([^"]*\)".*/\1/p' main.blood)
+          test -n "$const"
+          if [ "$const" != "$version" ]; then
+            echo "main.blood VERSION ($const) does not match package.blood ($version)" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match package.blood version v${version}" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Package ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: Linux-x86_64
+            blood_asset: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: Linux-aarch64
+            blood_asset: linux-arm64
+          - runner: macos-15
+            target: Darwin-arm64
+            blood_asset: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates clang curl file git make python3 zsh
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.blood_asset }}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Build and test release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          test "$(blood --version | awk '{print $2}')" = "$BLOOD_VERSION"
+          make test
+          make integration
+          test "$(./ish version | awk '{print $2}')" = "$VERSION"
+          make package
+          test -f "dist/ish-${VERSION}-${{ matrix.target }}.tar.gz"
+          test -f "dist/ish-${VERSION}-${{ matrix.target }}.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum -c "ish-${VERSION}-${{ matrix.target }}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 -c "ish-${VERSION}-${{ matrix.target }}.tar.gz.sha256")
+          fi
+          file ish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ish-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          (cd dist && sha256sum -c *.sha256)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/*.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ish $VERSION" \
+              --generate-notes \
+              --verify-tag
+          fi
