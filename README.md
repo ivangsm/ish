@@ -1,57 +1,47 @@
 # ish
 
-Prompt, sugerencias por historial, resaltado y gestor opcional de plugins para Zsh. La integración se genera con el propio ejecutable. Las sugerencias funcionan localmente. El gestor de plugins utiliza Git para descargar las fuentes que elijas.
+ish brings a Git-aware prompt, history-based suggestions, syntax highlighting, and optional plugin management to Zsh. Written in Blood, it integrates with Zsh's editor and completion system. Suggestions run locally. Git downloads any plugins you choose to install.
 
-ish reúne en una sola herramienta un prompt con información de Git y versiones de herramientas, sugerencias basadas en el historial, resaltado de comandos y carga opcional de plugins. Está escrito en Blood y se integra con el editor y el completado de Zsh.
+## Quick start
 
-## Instalación rápida
+Building requires Zsh, Git, `make`, and Blood. The project has been tested on Apple Silicon macOS with Zsh 5.9 and Blood 0.0.30.
 
-Necesitas Zsh, Git, `make` y Blood para compilar. El proyecto se ha comprobado en macOS con Apple Silicon, Zsh 5.9 y Blood 0.0.30.
-
-Desde el directorio del proyecto, compila e instala el ejecutable en `~/.local/bin`.
+From the project directory, build and install to `~/.local/bin`:
 
 ```sh
 make
 make install
 ```
 
-Asegúrate de que `~/.local/bin` esté en tu `PATH` y añade esta línea a tu `~/.zshrc`, después de inicializar mise, los alias y las funciones.
+Ensure `~/.local/bin` is in your `PATH`, then add this line to `~/.zshrc` after initializing mise, aliases, and functions:
 
 ```zsh
 eval "$(ish init zsh)"
 ```
 
-Abre una terminal nueva y comprueba la instalación con `ish version` e `ish doctor`. Conserva tu configuración de `compinit` para seguir usando el completado con Tab.
+Open a new terminal and run `ish version` and `ish doctor`. Keep your `compinit` configuration for Tab completion. Disable other prompt, highlighting, or suggestion integrations that compete for the same widgets or keys.
 
-## Inicio
+`make install` accepts `PREFIX` and `DESTDIR`. You can also copy the executable from a distribution archive into a directory on your PATH. If you already load ish with an absolute path, you can keep that initialization line. The integration defines an `ish` function when the executable is absent from PATH.
 
-`make install` admite `PREFIX` y `DESTDIR`. Desde un archivo de distribución puedes copiar el ejecutable a un directorio de tu PATH.
+Existing tabs retain their previous integration until restarted. Version 1 uses a separate socket and ignores the legacy `/tmp/ish-$USER.sock` path. Installation leaves existing history untouched. Close or restart old sessions before cleaning events.
 
-Añade una sola inicialización a `~/.zshrc`, después de las funciones, los alias, los atajos y la activación de mise. Conserva `compinit` y tus opciones de completado. Para evitar que varios widgets compitan por la misma tecla, desactiva las otras integraciones de prompt, resaltado y sugerencias que estés sustituyendo.
+## Daily use
 
-```zsh
-eval "$(ish init zsh)"
-```
-
-Si ya cargas el binario por ruta absoluta, puedes mantener esa línea. Abre una pestaña nueva. La integración ofrece una función `ish` si el programa no está en el PATH. Las pestañas abiertas antes de actualizar conservan el código de integración anterior. La versión 1 usa un socket propio e ignora la ruta heredada `/tmp/ish-$USER.sock`. No modifica el historial existente durante la instalación. Cierra o reinicia las sesiones antiguas antes de limpiar eventos.
-
-## Uso diario
-
-| Acción | Resultado |
+| Action | Result |
 | --- | --- |
-| Flecha derecha al final | Acepta el texto gris completo |
-| Alt+F o Esc y luego F | Acepta la siguiente palabra |
-| Sin sugerencia | Conserva la acción previa de la tecla |
-| Tab | Usa el completado de Zsh |
-| Espacio o tabulador inicial | Omite esa orden en ish y, con las sugerencias activas, en el historial de Zsh |
-| `ish-private on` y `ish-private off` | Pausa o reanuda el aprendizaje, la comunicación del editor y el guardado en el historial de Zsh de esta pestaña |
-| `ish-private status` | Informa del interruptor local de la pestaña |
+| Right arrow at the end of the line | Accept the whole suggestion |
+| Alt+F, or Esc then F | Accept the next word |
+| No suggestion | Preserve the key's previous action |
+| Tab | Use Zsh completion |
+| Leading space or tab | Exclude the command from ish and, when suggestions are enabled, Zsh history |
+| `ish-private on` / `ish-private off` | Pause or resume learning, editor communication, and Zsh history recording for this tab |
+| `ish-private status` | Show the tab's privacy setting |
 
-La flecha del prompt se pone roja si falla el último comando. La duración aparece a partir de dos segundos. La resolución de alias, funciones, builtins y ejecutables usa el estado de la sesión activa, incluidos los cambios de PATH. El subcomando independiente `ish highlight` no tiene acceso a los alias privados del proceso Zsh.
+The prompt arrow turns red when the last command fails. Durations appear after two seconds. Alias, function, builtin, and executable resolution uses the active shell state, including PATH changes. The standalone `ish highlight` command cannot access aliases private to a Zsh process.
 
-## Configuración
+## Configuration
 
-`ish config init` crea un TOML mínimo sin reemplazar archivos existentes. La ruta predeterminada es `~/.config/ish/config.toml`. Consulta `ish config show` para ver los valores efectivos y `ish config check` para validar. Este ejemplo elige un prompt progresivo y evita un segundo historial persistente.
+Run `ish config init` to create a minimal TOML file without overwriting an existing one. The default path is `~/.config/ish/config.toml`. Use `ish config show` to see effective values and `ish config check` to validate the file. This example enables a progressive prompt and avoids a second persistent history:
 
 ```toml
 [prompt]
@@ -77,23 +67,23 @@ decay_days = 14
 enabled = true
 ```
 
-- Los temas disponibles son `default`, `minimal`, `ocean` y `plain`. Los valores explícitos sobrescriben el tema. Los colores admiten parámetros ANSI SGR numéricos. `status` añade el código numérico de error al formato.
-- `async = true` pinta primero el directorio y la duración. ZLE recibe el prompt completo por una tubería en segundo plano. Se descartan resultados de líneas finalizadas. Está desactivado de forma predeterminada. Las sugerencias y el resaltado siempre usan eventos de ZLE.
-- `git_cache_ms = 0` pide datos actuales. En repositorios lentos puedes probar 300. Los cambios sin preparar pueden tardar ese intervalo en verse. El índice, HEAD y las referencias locales invalidan la caché. Los worktrees enlazados y ciertos entornos Git consultan directamente a Git. Para ver solo la rama, quita `git_status` del formato.
-- Las versiones de Dart, Node, Python, Bun, Swift y Blood se detectan según los archivos del directorio actual. Se respetan los ejecutables de tu PATH, incluido mise. `tool_timeout_ms` limita cada consulta y `tool_budget_ms` limita el tiempo compartido de las sondas. Las lecturas de archivos tienen su propia latencia.
-- `repository = true` agrupa los subdirectorios por raíz Git. Fuera de Git o con la opción desactivada se usa el directorio. Si creas o eliminas una raíz Git, usa `ish daemon reload` para invalidar las rutas guardadas.
+- Available themes are `default`, `minimal`, `ocean`, and `plain`. Explicit settings override the theme. Colors use numeric ANSI SGR parameters. Add `status` to the format to show the numeric exit code.
+- `async = true` displays the directory and duration first, then sends the complete prompt to ZLE through a background pipe. Results for finished lines are discarded. This is disabled by default. Suggestions and highlighting always use ZLE events.
+- `git_cache_ms = 0` requests current Git data. Try 300 in slow repositories. Unstaged changes may take that long to appear. Changes to the index, HEAD, and local references invalidate the cache. Linked worktrees and certain Git environments query Git directly. Remove `git_status` from the format to show only the branch.
+- Dart, Node, Python, Bun, Swift, and Blood versions are detected from files in the current directory. Executables on PATH, including mise shims, are respected. `tool_timeout_ms` limits each probe and `tool_budget_ms` limits their shared time budget. Filesystem reads have their own latency.
+- `repository = true` groups subdirectories by Git root. Outside Git, or when disabled, the current directory is used. Run `ish daemon reload` after creating or removing a Git root to invalidate cached paths.
 
-## Historial y privacidad
+## History and privacy
 
-Por compatibilidad, `persist` y `bootstrap_history` están activos inicialmente. Se guarda un registro local en `~/.local/share/ish/events.tsv` con hora, comando anterior, comando y directorio, en texto plano con permisos 0600 al crearlo. El contador auxiliar solo guarda tamaño y número de entradas. El registro se reduce a la ventana configurada cuando supera el doble. No guardes secretos en argumentos de comandos. El filtro de espacios no identifica automáticamente todas las credenciales.
+For compatibility, `persist` and `bootstrap_history` are enabled by default. A local plaintext log at `~/.local/share/ish/events.tsv` stores the time, previous command, command, and directory. It is created with mode 0600. An auxiliary counter stores only size and entry count. The log is reduced to the configured window when it exceeds twice that size. Avoid putting secrets in command arguments. The leading-space filter does not detect every credential.
 
-- `persist = false` permite aprender en memoria y omite la lectura y escritura del registro propio. `bootstrap_history = false` omite la importación de Zsh. Si ambas opciones están desactivadas, la recarga descarta lo aprendido en memoria.
-- `enabled = false` o `private_mode = true` suspende el aprendizaje y las sugerencias del daemon. El historial de Zsh es independiente. Para evitar que la pestaña guarde comandos en él durante una sesión sensible usa `ish-private on` antes de escribirlos. Al iniciar con `private_mode = true` también se activa ese interruptor local.
-- El daemon lee los cambios de configuración en la siguiente petición. Ante errores de lectura o de TOML suspende el historial de ish. Para instalar o retirar hooks, cambiar teclas o cambiar el modo asíncrono, abre una pestaña nueva.
-- Se descartan órdenes con blanco inicial. Cada pestaña conserva un identificador de contexto, que deja de ser válido al cambiar la configuración. La importación empareja hora y texto en el historial extendido. Sin marcas de tiempo, el recuento de duplicados por texto es aproximado.
-- `ish history clean` muestra solo recuentos. `ish history clean --apply` elimina filas privadas o mal formadas y limpia los campos anteriores privados de forma atómica. Solo afecta a los eventos de ish. Revisa la vista previa y guarda una copia privada si necesitas conservar el original.
+- `persist = false` learns in memory and skips reading or writing ish's event log. `bootstrap_history = false` skips importing Zsh history. With both disabled, a reload discards what was learned in memory.
+- `enabled = false` or `private_mode = true` suspends daemon learning and suggestions. Zsh history is separate. Use `ish-private on` before a sensitive session to prevent that tab from recording commands in Zsh history. Starting with `private_mode = true` also enables the local privacy switch.
+- The daemon reads configuration changes on the next request. Read or TOML errors suspend ish history. Open a new tab to install or remove hooks, change bindings, or change asynchronous prompt mode.
+- Commands with leading whitespace are excluded. Each tab holds a context identifier that becomes invalid when configuration changes. Import matches timestamps and text in extended history. Without timestamps, duplicate counts by text are approximate.
+- `ish history clean` previews counts only. `ish history clean --apply` atomically removes private or malformed rows and clears private previous-command fields. It affects only ish events. Review the preview and keep a private backup if you need the original.
 
-## Daemon y diagnóstico
+## Daemon and diagnostics
 
 ```zsh
 ish doctor
@@ -103,26 +93,26 @@ ish daemon stop
 ish benchmark --runs 50
 ```
 
-La integración inicia el daemon si lo necesita y puede volver a iniciarlo al editar después de una caída o parada. Para apagar los módulos desactiva sugerencias y resaltado y abre una sesión nueva. `ish stats` reconstruye los recuentos a partir de las fuentes persistentes. `ish daemon status` refleja el proceso activo. El benchmark informa mediana y percentil 95 en microsegundos para el render completo y, con daemon, una consulta combinada con el prefijo `git `. Nunca imprime el texto de las sugerencias.
+The integration starts the daemon when needed and can restart it during editing after a crash or stop. To turn off the modules, disable suggestions and highlighting and open a new session. `ish stats` rebuilds counts from persistent sources. `ish daemon status` reports the running process. The benchmark reports median and 95th-percentile microseconds for a full prompt render and, when the daemon is running, a combined request with the prefix `git `. It does not print suggestion text.
 
-Se respetan las rutas XDG y las variables `ISH_CONFIG`, `ISH_HISTFILE`, `ISH_EVENTS`, `ISH_SOCKET`, `ISH_PLUGINS_CONFIG`, `ISH_PLUGINS_LOCK` e `ISH_PLUGINS_DIR`. Usa rutas absolutas. El socket vive dentro de `$XDG_RUNTIME_DIR/ish` o de la caché privada `ish/run`. Su directorio requiere permisos 0700. Para perfiles independientes usa sockets distintos.
+XDG paths and `ISH_CONFIG`, `ISH_HISTFILE`, `ISH_EVENTS`, `ISH_SOCKET`, `ISH_PLUGINS_CONFIG`, `ISH_PLUGINS_LOCK`, and `ISH_PLUGINS_DIR` are supported. Use absolute paths. The socket lives under `$XDG_RUNTIME_DIR/ish` or the private `ish/run` cache directory, which requires mode 0700. Use separate sockets for independent profiles.
 
-## Plugins opcionales
+## Optional plugins
 
 ```zsh
-ish plugin add /ruta/al/repositorio --name ejemplo --source ejemplo.plugin.zsh
+ish plugin add /path/to/repository --name example --source example.plugin.zsh
 ish plugin install
 ish plugin status
 ish plugin update
 ish plugin rollback
 ```
 
-También se admiten URL Git y `--rev`. Solo instala fuentes de confianza. Cada script se ejecuta dentro de tu shell. El manifiesto está en `~/.config/ish/plugins.toml` y el lock en `~/.local/share/ish/plugins.lock.toml`. La instalación respeta el commit y el script fijados. La actualización prepara versiones independientes antes de publicar un lock nuevo. Un error deja activo el anterior. Se conserva una generación para rollback. Las revisiones anteriores permanecen en disco. La carga verifica origen, HEAD, archivo rastreado y estado del checkout con Git, lo que añade trabajo al inicio por cada plugin. Los cambios se aplican al abrir otra pestaña.
+Git URLs and `--rev` are also supported. Install only trusted sources, since each script runs in your shell. The manifest is `~/.config/ish/plugins.toml` and the lock is `~/.local/share/ish/plugins.lock.toml`. Installation respects the pinned commit and entry script. Updates prepare separate revisions before publishing a new lock. On failure the previous lock remains active. One generation is retained for rollback, and previous revisions remain on disk. Loading checks the origin, HEAD, tracked entry file, and checkout status with Git, adding startup work per plugin. Open a new tab to load changes.
 
-## Verificación y distribución
+## Verification and distribution
 
-`make test` realiza análisis, lint y pruebas nativas. `make integration` usa Python 3, Zsh, Git, sockets Unix y pseudoterminales con directorios temporales aislados. `make package` crea en `dist/` un archivo para el sistema y arquitectura actuales, junto con su suma SHA-256. No publica el archivo.
+`make test` runs checks, lint, and native tests. `make integration` uses Python 3, Zsh, Git, Unix sockets, and pseudo-terminals with isolated temporary directories. `make package` creates an archive for the current OS and architecture in `dist/`, along with its SHA-256 checksum. It does not publish the archive.
 
-## Licencia
+## License
 
-Distribuido bajo la [licencia MIT](LICENSE). Copyright © 2027 Iván Salazar.
+Distributed under the [MIT License](LICENSE). Copyright © 2027 Iván Salazar.
