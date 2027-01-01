@@ -144,7 +144,7 @@ _ish_close() {
 }
 
 _ish_clear() {
-  if (( _ISH_HIGHLIGHT && ${#region_highlight} )); then
+  if (( ${#region_highlight} )); then
     region_highlight=( "${(@)region_highlight:#* memo=ish}" )
   fi
   [[ -n $_ISH_GHOST && $POSTDISPLAY == "$_ISH_GHOST" ]] && POSTDISPLAY=''
@@ -196,6 +196,7 @@ _ish_apply() {
     if [[ $REPLY == "$BUFFER"?* ]]; then
       _ISH_GHOST="${REPLY:${#BUFFER}}"
       POSTDISPLAY="$_ISH_GHOST"
+      region_highlight+=("${#BUFFER} $(( ${#BUFFER} + ${#_ISH_GHOST} )) fg=8 memo=ish")
     fi
   fi
   return 0
@@ -315,7 +316,6 @@ if (( _ISH_HIGHLIGHT || _ISH_SUGGEST )); then
 fi
 if (( _ISH_SUGGEST )); then
   typeset -gA _ISH_FALLBACK
-  (( ${zle_highlight[(I)postdisplay:*]} )) || zle_highlight+=( postdisplay:fg=8 )
   _ish_bind '^[[C' _ish_accept_right
   _ish_bind '^[OC' _ish_accept_application
   _ish_bind '^[f' _ish_accept_word

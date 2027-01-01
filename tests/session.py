@@ -67,9 +67,11 @@ def interactive():
         send(b'ec')
         lines = snapshot()
         assert lines[:2] == ['ec', 'ho alpha beta'], lines
+        assert f'2 {2 + len(lines[1])} fg=8 memo=ish' in lines[2], lines
         send(b'\x1bf')
         lines = snapshot()
         assert lines[:2] == ['echo', ' alpha beta'], lines
+        assert f'4 {4 + len(lines[1])} fg=8 memo=ish' in lines[2], lines
         send(b'\x1b[C')
         assert snapshot()[:2] == ['echo alpha beta', '']
         for word in ['ll', 'ubup', 'setopt', 'unsetopt']:
@@ -199,6 +201,47 @@ with tempfile.TemporaryDirectory(prefix='ish-', dir='/tmp') as tmp:
             finally:
                 if server.poll() is None: server.terminate()
                 server.wait()
+
+def ghost_style_checks():
+    with tempfile.TemporaryDirectory(prefix='ish-ghost-') as tmp:
+        home = Path(tmp)
+        cfg = home / 'config'
+        cfg.write_text('[prompt]\nenabled=false\n[suggest]\nenabled=false\n[highlight]\nenabled=false\n')
+        script = (
+            'eval "$("$BIN" init zsh)"\n'
+            '_ISH_SUGGEST=1\n'
+            '_ISH_SEQ=1\n'
+            'BUFFER=ec\n'
+            'CURSOR=2\n'
+            "_ISH_RESP=$'HS\\t1\\techo alpha beta'\n"
+            '_ish_apply\n'
+            'print -r -- "ghost=$POSTDISPLAY"\n'
+            'print -r -- "range=$region_highlight"\n'
+            '_ISH_SEQ=2\n'
+            'BUFFER=ech\n'
+            'CURSOR=3\n'
+            "_ISH_RESP=$'HS\\t2\\techo alpha beta'\n"
+            '_ish_apply\n'
+            'print -r -- "ghost2=$POSTDISPLAY"\n'
+            'print -r -- "range2=$region_highlight"\n'
+            '_ish_finish\n'
+            'print -r -- "range3=$region_highlight"\n'
+        )
+        env = dict(HOME=tmp, ZDOTDIR=tmp, ISH_CONFIG=str(cfg), BIN=binary,
+                   TERM='dumb', LANG='en_US.UTF-8', PATH='/usr/bin:/bin:/usr/sbin:/sbin')
+        result = sp.run(['/bin/zsh', '-dfc', script], cwd=tmp, env=env,
+                        text=True, capture_output=True, timeout=5)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert result.stdout.splitlines() == [
+            'ghost=ho alpha beta',
+            'range=2 15 fg=8 memo=ish',
+            'ghost2=o alpha beta',
+            'range2=3 15 fg=8 memo=ish',
+            'range3=',
+        ], result.stdout
+        print('ghost suffix highlight and cleanup passed')
+
+ghost_style_checks()
 
 # Check migration from the v0.1 exported socket and a genuine cold start with no state.
 with tempfile.TemporaryDirectory(prefix='ish-init-', dir='/tmp') as tmp:
