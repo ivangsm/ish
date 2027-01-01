@@ -1,0 +1,445 @@
+namespace ish
+
+const VERSION: str = "1.0.0"
+
+fn say(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn fail_msg(prefix: str, e: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ish: $prefix: $e")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}
+
+fn run_cli() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 1u64 {
+        print_help()
+        return 0u8
+    }
+    let cmd = args[0].clone()
+    if cmd == "prompt" {
+        return cmd_prompt(args)
+    }
+    if cmd == "init" {
+        return cmd_init(args)
+    }
+    if cmd == "daemon" {
+        return cmd_daemon(args)
+    }
+    if cmd == "daemon-ping" || cmd == "ping" {
+        let sock = socket_path()
+        if daemon_ping(sock) { return 0u8 } else { return 1u8 }
+    }
+    if cmd == "record" {
+        return cmd_record(args)
+    }
+    if cmd == "plugin" {
+        return cmd_plugin(args)
+    }
+    if cmd == "suggest" {
+        return cmd_suggest(args)
+    }
+    if cmd == "highlight" {
+        return cmd_highlight(args)
+    }
+    if cmd == "history" { return cmd_history(args) }
+    if cmd == "benchmark" { return cmd_benchmark(args) }
+    if cmd == "stats" {
+        return cmd_stats()
+    }
+    if cmd == "doctor" {
+        return cmd_doctor()
+    }
+    if cmd == "config" {
+        return cmd_config(args)
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_help()
+        return 0u8
+    }
+    if cmd == "version" || cmd == "--version" {
+        let _ = say("ish $VERSION\n")
+        return 0u8
+    }
+    let _ = say("ish: unknown command '$cmd' (try: ish help)\n")
+    2u8
+}
+
+fn print_help() -> () needs { std.sys.Stdio } {
+    let _ = say("ish $VERSION - Zsh prompt, history suggestions, highlighting and plugins\n")
+    let _ = say("usage: ish <command> [args]\n")
+    let _ = say("  prompt [--status N] [--cwd DIR] [--duration-ms N] [--fast]\n")
+    let _ = say("  init zsh                          print shell integration to eval\n")
+    let _ = say("  daemon [--socket PATH]            run suggestion/highlight daemon\n")
+    let _ = say("  ping                              check daemon liveness\n")
+    let _ = say("  record PREV CMD CWD               append a command event\n")
+    let _ = say("  plugin add|install|update|rollback|list|load|status\n")
+    let _ = say("  suggest PREFIX [--prev CMD] [--cwd DIR]\n")
+    let _ = say("  highlight LINE [--cwd DIR]        print zsh region_highlight\n")
+    let _ = say("  daemon reload|stop|status\n")
+    let _ = say("  history clean [--apply] | benchmark [--runs N]\n")
+    let _ = say("  stats | doctor | config show|init|check\n")
+    let _ = say("  Zsh: ish-private on|off|status, Right accepts, Alt+F accepts a word\n")
+}
+
+fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    let prefix = "${flag}="
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if a == flag && i + 1u64 < args.len() {
+            let v = args[i + 1u64].clone()
+            if !v.starts_with("--") {
+                return v
+            }
+        }
+        if a.starts_with(prefix) && a.len() > prefix.len() {
+            return a[prefix.len()..].clone()
+        }
+    }
+    fallback.clone()
+}
+
+fn cmd_prompt(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let cfg = effective_config()
+    let st_raw = flag_value(args, "--status", "0")
+    let status = std.num.parse_i64(st_raw) ?? 0i64
+    let cwd = flag_value(args, "--cwd", env_or("PWD", "."))
+    let home = env_or("HOME", "")
+    let ps_raw = flag_value(args, "--prompt-subst", "off")
+    let prompt_subst = ps_raw == "on" || ps_raw == "1" || ps_raw == "true"
+    if !cfg.prompt.enabled {
+        return 0u8
+    }
+    let duration_ms = std.num.parse_u64(flag_value(args, "--duration-ms", "0")) ?? 0u64
+    if args.contains("--fast") {
+        cfg.prompt.format = "directory duration"
+    }
+    let text = render(cfg.prompt, PromptInput { status, cwd, home, prompt_subst, duration_ms })
+    if say(text) { 0u8 } else { 1u8 }
+}
+
+fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 || args[1] != "zsh" {
+        let _ = say("ish: usage: ish init zsh\n")
+        return 2u8
+    }
+    let exe = std.sys.Process.self_path() ?? env_or("ISH_BIN", "ish")
+    let sock = socket_path()
+    let script = zsh_script(exe, sock, effective_config())
+    // Append statically resolved plugin source lines from the installed lock.
+    let mut_text = script
+    let lines = try { load_lines(plugins_lock_path())? } catch { std.sys.IoError { .. } => Vec.new(), std.Malformed { .. } => {
+        std.sys.Stdio.eprintln("ish: warning: ignoring malformed plugins lock")
+        Vec.new()
+    } }
+    if lines.len() > 0u64 {
+        mut_text.push("\n# --- plugins ---\n")
+        for l in lines {
+            mut_text.push(l)
+            mut_text.push("\n")
+        }
+    }
+    if say(mut_text) { 0u8 } else { 1u8 }
+}
+
+fn cmd_daemon(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let sock = flag_value(args, "--socket", socket_path())
+    if args.len() < 2u64 || args[1].starts_with("--socket") { return daemon_run(sock) }
+    let op = match args[1] {
+        "stop" => "STOP",
+        "reload" => "RELOAD",
+        "status" => "INFO",
+        _ => return 2u8,
+    }
+    let response = daemon_rpc(sock, op) ?? return fail_msg("daemon unavailable", sock)
+    let _ = say("$response\n")
+    if response.starts_with("ERR") { 1u8 } else { 0u8 }
+}
+
+fn cmd_record(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 4u64 {
+        let _ = say("ish: usage: ish record PREV CMD CWD\n")
+        return 2u8
+    }
+    let rcfg = effective_config()
+    if !suggestions_active(rcfg.suggest) || !rcfg.suggest.persist || history_private(args[2]) || args[2].len() > MAX_COMMAND_BYTES {
+        return 0u8
+    }
+    let now = std.time.wall_ns() / 1000000000i64
+    let res = try { append_event_file(events_path(), HistoryEvent { prev: args[1].clone(), cmd: args[2].clone(), cwd: args[3].clone(), ts: now }, rcfg.suggest.max_events)?; true } catch { std.sys.IoError { kind, path } => {
+        let _ = say("ish: cannot record event: $kind ($path)\n")
+        false
+    } }
+    if res { 0u8 } else { 1u8 }
+}
+
+fn cmd_plugin(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 {
+        let _ = say("ish: usage: ish plugin add|install|update|rollback|list|load|status\n")
+        return 2u8
+    }
+    let sub = args[1].clone()
+    if sub == "rollback" {
+        if rollback_plugins(plugins_lock_path()) { return 0u8 }
+        return fail_msg("rollback", "no verified previous revision")
+    }
+    if sub == "add" {
+        if args.len() < 3u64 {
+            let _ = say("ish: usage: ish plugin add URL [--name NAME] [--source FILE] [--rev REF]\n")
+            return 2u8
+        }
+        let url = args[2].clone()
+        let mut_name = flag_value(args, "--name", "")
+        if mut_name.len() == 0u64 {
+            let trimmed = url.clone()
+            while trimmed.ends_with("/") {
+                trimmed = trimmed[0..trimmed.len() - 1u64].clone()
+            }
+            let stripped = if trimmed.ends_with("/.git") {
+                trimmed[0..trimmed.len() - 5u64].clone()
+            } else {
+                trimmed.clone()
+            }
+            let parts = stripped.split("/")
+            mut_name = parts[parts.len() - 1u64].clone()
+            if mut_name.ends_with(".git") {
+                mut_name = mut_name[0..mut_name.len() - 4u64].clone()
+            }
+        }
+        let source = flag_value(args, "--source", "")
+        let rev = flag_value(args, "--rev", "")
+        if add_plugin(plugins_manifest_path(), PluginSpec { name: mut_name, url, source, rev }) {
+            let _ = say("ish: added plugin\n")
+            0u8
+        } else {
+            let _ = say("ish: failed to update manifest\n")
+            1u8
+        }
+    } else if sub == "install" {
+        let lines: Vec<str> = Vec.new()
+        let l = lines
+        let ok = install_all(plugins_manifest_path(), plugins_lock_path(), plugins_dir(), mut l)
+        print_lines(l)
+        if ok { 0u8 } else { 1u8 }
+    } else if sub == "update" {
+        let lines: Vec<str> = Vec.new()
+        let l = lines
+        let ok = update_all(plugins_manifest_path(), plugins_lock_path(), plugins_dir(), mut l)
+        print_lines(l)
+        if ok { 0u8 } else { 1u8 }
+    } else if sub == "load" {
+        let lines = load_lines(plugins_lock_path()) ?? {
+            std.sys.Stdio.eprintln("ish: cannot verify plugin lock or checkout")
+            return 1u8
+        }
+        for l in lines {
+            if !say("$l\n") { return 1u8 }
+        }
+        0u8
+    } else if sub == "list" || sub == "status" {
+        let specs = load_manifest(plugins_manifest_path()) ?? return fail_msg("manifest", "invalid or unreadable")
+        let locks = load_lock(plugins_lock_path()) ?? return fail_msg("lock", "invalid or unreadable")
+        let failed = false
+        for spec in specs {
+            let commit = "not installed"
+            for l in locks {
+                if l.name == spec.name {
+                    if sub == "status" && !plugin_verified(l) { commit = "verification failed (${l.commit})"; failed = true } else { commit = l.commit.clone() }
+                }
+            }
+            let _ = say("${spec.name}\t${spec.url}\t$commit\n")
+        }
+        if sub == "status" {
+            for l in locks {
+                let listed = false
+                for spec in specs { if spec.name == l.name { listed = true } }
+                if !listed {
+                    let _ = say("${l.name}\t${l.commit}\tlocked but absent from manifest\n")
+                    failed = true
+                }
+            }
+        }
+        if failed { 1u8 } else { 0u8 }
+    } else {
+        let _ = say("ish: unknown plugin subcommand '$sub'\n")
+        2u8
+    }
+}
+
+fn print_lines(lines: Vec<str>) needs { std.sys.Stdio } {
+    for l in lines {
+        let _ = say("$l\n")
+    }
+}
+
+fn cmd_suggest(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 {
+        let _ = say("ish: usage: ish suggest PREFIX [--prev CMD] [--cwd DIR]\n")
+        return 2u8
+    }
+    let prefix = args[1].clone()
+    let prev = flag_value(args, "--prev", "")
+    let cwd = flag_value(args, "--cwd", env_or("PWD", "."))
+    let cfg = effective_config()
+    if !suggestions_active(cfg.suggest) {
+        return 1u8
+    }
+    let model = load_combined_model(cfg.suggest)
+    let now = std.time.wall_ns() / 1000000000i64
+    let repos = RepoCache.new()
+    let root = repos.context(cwd, cfg.suggest.repository)
+    match model.suggest(prefix, prev, root, now, cfg.suggest.decay_days) {
+        .Some(s) => {
+            let _ = say("$s\n")
+            0u8
+        },
+        .None => 1u8,
+    }
+}
+
+fn cmd_highlight(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 {
+        let _ = say("ish: usage: ish highlight LINE [--cwd DIR]\n")
+        return 2u8
+    }
+    let line = args[1].clone()
+    let cwd = flag_value(args, "--cwd", env_or("PWD", "."))
+    let cfg = effective_config()
+    if !cfg.highlight.enabled {
+        if say("\n") { 0u8 } else { 1u8 }
+    } else {
+        let spans = highlight(line, cwd, ShellPaths { home: home_dir(), path_env: env_or("PATH", "/usr/bin:/bin") })
+        if say("${spans_to_zsh(spans)}\n") { 0u8 } else { 1u8 }
+    }
+}
+
+fn cmd_stats() -> u8 needs { std.sys.Host } {
+    let cfg = effective_config()
+    let model = load_combined_model(cfg.suggest)
+    let _ = say("commands\t${model.size()}\n")
+    let _ = say("transitions\t${model.transitions()}\n")
+
+    0u8
+}
+
+fn cmd_doctor() -> u8 needs { std.sys.Host } {
+    let _ = say("ish $VERSION\n")
+    let _ = say("config\t${config_path()}\n")
+    let _ = say("manifest\t${plugins_manifest_path()}\n")
+    let _ = say("lock\t${plugins_lock_path()}\n")
+    let _ = say("plugins_dir\t${plugins_dir()}\n")
+    let _ = say("events\t${events_path()}\n")
+    let sock = socket_path()
+    let start = std.sys.Clock.now()
+    let alive = daemon_ping(sock)
+    let elapsed_us = (std.sys.Clock.now() - start) / 1000u64
+    let _ = say("socket\t$sock\t${if alive { "up" } else { "down" }}\n")
+    let path = config_path()
+    let parsed: Option<Config> = try Config.load(path)
+    let valid = parsed.is_some()
+    let cfg = parsed ?? Config.safe()
+    let _ = say("valid\t$valid\nsuggestions\t${suggestions_active(cfg.suggest)}\npersist\t${cfg.suggest.persist && suggestions_active(cfg.suggest)}\n")
+    if alive {
+        let info = daemon_rpc(sock, "INFO") ?? "unavailable"
+        let _ = say("daemon\t$info\nping_us\t$elapsed_us\n")
+    }
+    let specs = load_manifest(plugins_manifest_path()) ?? return fail_msg("manifest", "invalid")
+    let locks = load_lock(plugins_lock_path()) ?? return fail_msg("lock", "invalid")
+    let _ = say("plugins\t${specs.len()}\tinstalled=${locks.len()}\n")
+    let healthy = valid
+    for l in locks {
+        if !plugin_verified(l) { let _ = say("unverified\t${l.name}\n"); healthy = false }
+    }
+    if healthy { 0u8 } else { 1u8 }
+}
+
+fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 {
+        let _ = say("ish: usage: ish config show|init|check\n")
+        return 2u8
+    }
+    let sub = args[1].clone()
+    if sub == "show" || sub == "check" {
+        let cfg = Config.load(config_path()) ?? return fail_msg("invalid or unreadable configuration", config_path())
+        if sub == "check" { let _ = say("ok\n") } else { let _ = say(config_text(cfg)) }
+        0u8
+    } else if sub == "init" {
+        let path = config_path()
+        let dir = std.path.parent(path) ?? "."
+        let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { kind, .. } => {
+            let _ = say("ish: cannot create config dir: $kind\n")
+            false
+        } }
+        if !made {
+            return 1u8
+        }
+        let exists = std.sys.Fs.exists(path) ?? false
+        if exists {
+            let _ = say("ish: $path already exists (not overwritten)\n")
+            return 1u8
+        }
+        let content = "# ish — run ish config show for all effective settings\n[prompt]\ntheme = \"default\"\n\n[suggest]\nenabled = true\npersist = true\nbootstrap_history = true\nprivate_mode = false\n\n[highlight]\nenabled = true\n"
+        let res = try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { kind, .. } => {
+            let _ = say("ish: cannot write $path: $kind\n")
+            false
+        } }
+        if res {
+            let _ = say("ish: wrote $path\n")
+            0u8
+        } else {
+            1u8
+        }
+    } else {
+        let _ = say("ish: unknown config subcommand '$sub'\n")
+        2u8
+    }
+}
+
+fn cmd_history(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 || args[1] != "clean" || args.len() > 3u64 || (args.len() == 3u64 && args[2] != "--apply") {
+        return fail_msg("usage", "ish history clean [--apply]")
+    }
+    let dry = args.len() == 2u64
+    let (removed, scrubbed) = history_cleanup(events_path(), dry) ?? return fail_msg("cannot clean", events_path())
+    let _ = say("preview=$dry removed=$removed sanitized=$scrubbed\n")
+    if !dry && daemon_ping(socket_path()) {
+        let reply = daemon_rpc(socket_path(), "RELOAD") ?? "ERR"
+        if reply != "OK" { return fail_msg("reload failed", "restart the daemon") }
+    }
+    0u8
+}
+
+fn cmd_benchmark(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let runs = std.num.parse_u64(flag_value(args, "--runs", "25")) ?? 0u64
+    if runs < 1u64 || runs > 500u64 { return fail_msg("runs", "choose 1..500") }
+    let bin = std.sys.Process.self_path() ?? "ish"
+    let socket = socket_path()
+    let live = daemon_ping(socket)
+    for label in ["prompt", "socket"] {
+        if label == "socket" && !live { let _ = say("socket unavailable\n"); continue }
+        let samples: Vec<u64> = Vec.new()
+        for i in 0..runs {
+            let start = std.sys.Clock.now()
+            if label == "prompt" {
+                let cmd = std.sys.command(bin)
+                std.sys.arg(mut cmd, "prompt")
+                cmd.stdout = .Capture
+                cmd.stderr = .Capture
+                let _ = std.sys.Process.run(cmd) ?? return 1u8
+            } else {
+                let _ = daemon_rpc(socket, "HS\t$i\tgit \t\t${esc_field(env_or("PWD", "."))}") ?? return 1u8
+            }
+            samples.push((std.sys.Clock.now() - start) / 1000u64)
+        }
+        samples.sort()
+        let _ = say("$label n=$runs median_us=${samples[runs / 2u64]} p95_us=${samples[(runs * 95u64 - 1u64) / 100u64]}\n")
+    }
+    0u8
+}

@@ -1,0 +1,294 @@
+namespace ish
+
+pub struct DaemonState {
+    contexts: Map<str, str> = Map.new<str, str>()
+    repos: RepoCache = RepoCache.new()
+    model: Model
+    cfg: Config
+    events_path: str
+    shell: ShellPaths
+    zle: ShellPaths
+    dropped_replies: u64 = 0
+    config_raw: str = ""
+    valid: bool = true
+    max_request: u64
+}
+
+const MAX_COMMAND_BYTES: u64 = 8192u64
+
+fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000000i64
+}
+
+fn bytes_to_text(b: std.bytes.Bytes) -> Option<str> {
+    let s = try { b.to_str()? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(s)
+}
+
+fn find_newline(b: [u8]) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+fn wait_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
+    let token = std.sys.Token { raw: 1u64 }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let reg = try { std.sys.Poll.register_fd(mut p, fd.borrow(), token, interest)?; true } catch { std.sys.IoError { .. } => false }
+    if !reg {
+        std.sys.Poll.close(mut p) ?? return false
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let n = try { std.sys.Poll.wait(mut p, mut events, std.Option.Some(timeout_ms * 1000000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+    std.sys.Poll.close(mut p) ?? return false
+    n > 0u64
+}
+
+fn read_request_line(fd: std.os.Fd, max_bytes: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        if !wait_readable(fd, 50u64) {
+            return Option.None
+        }
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096u64) ?? return Option.None
+        if got == 0u64 {
+            break
+        }
+        if buf.len() > max_bytes {
+            return Option.None
+        }
+        let nl = find_newline(std.bytes.Bytes.view_of(buf))
+        if nl is .Some(idx) {
+            let cut = std.bytes.Bytes.new()
+            cut.push_bytes(std.bytes.Bytes.view_of(buf)[0..idx])
+            return bytes_to_text(cut)
+        }
+    }
+    if buf.len() == 0u64 {
+        return Option.None
+    }
+    bytes_to_text(buf)
+}
+
+// Compare contents, including symlink targets and edits with identical timestamps.
+// Missing configuration selects defaults. Other I/O errors disable history.
+fn refresh_config(mut state: DaemonState, force: bool) needs { std.sys.Host } {
+    let path = config_path()
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => if std.sys.Fs.exists(path) ?? true { "[" } else { "" },
+        std.sys.IoError { .. } => "[",
+        std.Malformed { .. } => "[",
+    }
+    if !force && raw == state.config_raw { return }
+    state.config_raw = raw.clone()
+    state.valid = true
+    let cfg = try { Config.parse(raw)? } catch { std.Malformed { .. } => {
+        state.valid = false
+        Config.safe()
+    } }
+    state.contexts = Map.new<str, str>()
+    state.repos = RepoCache.new()
+    state.model = load_combined_model(cfg.suggest)
+    state.cfg = cfg
+}
+
+fn handle_request(mut state: DaemonState, line: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let clean = line.clone()
+    while clean.ends_with("\n") || clean.ends_with("\r") {
+        clean = clean[0..clean.len() - 1u64].clone()
+    }
+    if clean.len() == 0u64 {
+        return ""
+    }
+    let parts = clean.split("\t")
+    if parts.len() == 0u64 {
+        return ""
+    }
+    let kind = parts[0].clone()
+    if kind == "P" {
+        return "PONG\n"
+    }
+    if kind == "STOP" { return "OK\n" }
+    if kind == "RELOAD" { return if state.valid { "OK\n" } else { "ERR invalid config, history disabled\n" } }
+    if kind == "INFO" {
+        let sc = state.cfg.suggest
+        return "version=$VERSION valid=${state.valid} suggest=${suggestions_active(sc)} persist=${sc.persist && suggestions_active(sc)} highlight=${state.cfg.highlight.enabled} commands=${state.model.size()} dropped_replies=${state.dropped_replies}\n"
+    }
+    if kind == "S" {
+        let seq = if parts.len() > 1u64 { parts[1].clone() } else { "0" }
+        if parts.len() < 5u64 {
+            return "S\t$seq\t\n"
+        }
+        let prefix = unesc_field(parts[2])
+        let prev = unesc_field(parts[3])
+        let cwd = unesc_field(parts[4])
+        let now = now_secs()
+        let text_out = ""
+        if suggestions_active(state.cfg.suggest) {
+            let root = state.repos.context(cwd, state.cfg.suggest.repository)
+            let sugg = state.model.suggest(prefix, prev, root, now, state.cfg.suggest.decay_days)
+            text_out = match sugg {
+                .Some(s) => s,
+                .None => "",
+            }
+        }
+        return "S\t$seq\t${esc_field(text_out)}\n"
+    }
+    if kind == "HS" || kind == "Z" {
+        let seq = if parts.len() > 1u64 { parts[1].clone() } else { "0" }
+        if parts.len() < 5u64 {
+            return "HS\t$seq\t\n"
+        }
+        let text = unesc_field(parts[2])
+        let prev = if kind == "Z" { state.contexts.get(parts[3]) ?? "" } else { unesc_field(parts[3]) }
+        let cwd = unesc_field(parts[4])
+        let now = now_secs()
+        let sugg_text = if suggestions_active(state.cfg.suggest) {
+            let root = state.repos.context(cwd, state.cfg.suggest.repository)
+            match state.model.suggest(text, prev, root, now, state.cfg.suggest.decay_days) {
+                .Some(s) => s,
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let out = "HS\t$seq\t${esc_field(sugg_text)}"
+        if state.cfg.highlight.enabled {
+            let spans = if kind == "Z" { highlight(text, cwd, state.zle) } else { highlight(text, cwd, state.shell) }
+            if spans.len() > 0u64 { out.push("\t${format_spans(spans)}") }
+        }
+        out.push("\n")
+        return out
+    }
+    if kind == "H" {
+        let seq = if parts.len() > 1u64 { parts[1].clone() } else { "0" }
+        if parts.len() < 4u64 {
+            return "H\t$seq\n"
+        }
+        let text = unesc_field(parts[2])
+        let cwd = unesc_field(parts[3])
+        if !state.cfg.highlight.enabled {
+            return "H\t$seq\n"
+        }
+        let spans = highlight(text, cwd, state.shell)
+        let out = "H\t$seq"
+        if spans.len() > 0u64 { out.push("\t${format_spans(spans)}") }
+        out.push("\n")
+        return out
+    }
+    if kind == "R" || kind == "RZ" {
+        if !suggestions_active(state.cfg.suggest) || parts.len() < 4u64 {
+            return "OK\n"
+        }
+        if kind == "RZ" && parts.len() < 5u64 { return "ERR\n" }
+        let prev = if kind == "RZ" { state.contexts.remove(parts[1]) ?? "" } else { unesc_field(parts[1]) }
+        let cmd = unesc_field(parts[2])
+        let cwd = unesc_field(parts[3])
+        if history_private(cmd) || cmd.len() > MAX_COMMAND_BYTES { return "OK\n" }
+        let now = now_secs()
+        let event = HistoryEvent { prev, cmd, cwd, ts: now }
+        if state.cfg.suggest.persist {
+            try { append_event_file(state.events_path, event, state.cfg.suggest.max_events)? } catch {
+                std.sys.IoError { .. } => return "ERR\n",
+            }
+        }
+        let root = state.repos.context(event.cwd, state.cfg.suggest.repository)
+        state.model.record_after(event.prev, event.cmd, now, root)
+        if kind == "RZ" && parts[4].len() > 0u64 && parts[4].len() <= 128u64 {
+            if state.contexts.len() >= 512u64 { state.contexts = Map.new<str, str>() }
+            state.contexts.insert(parts[4].clone(), event.cmd)
+        }
+        return "OK\n"
+    }
+    if kind == "STATS" {
+        return "STATS\t${state.model.size()}\t${state.model.transitions()}\n"
+    }
+    "ERR\n"
+}
+
+fn prepare_socket_dir(socket: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(socket) ?? "."
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let parent = std.path.parent(dir) ?? "."
+        std.sys.Fs.make_dir_all(parent) ?? return false
+        let created = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch {
+            std.sys.IoError { kind, .. } => kind == .Exists,
+        }
+        if !created { return false }
+    }
+    let st = std.sys.Fs.lstat(dir) ?? return false
+    st.kind == .Dir && (st.mode & 63u16) == 0u16
+}
+
+fn remove_socket(socket: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(socket) ?? return false
+    if (st.mode & 0xf000u16) != 0xc000u16 { return false }
+    std.sys.Fs.remove(socket) ?? return false
+    true
+}
+
+pub fn daemon_run(socket: str) -> u8 needs { std.sys.Host } {
+    if !prepare_socket_dir(socket) {
+        std.sys.Stdio.eprintln("ish: socket requires a private directory (0700): $socket")
+        return 1u8
+    }
+    let guard = std.sys.Fs.lock_path_within(socket, std.time.millis(0i64)) ?? return 1u8
+    defer std.sys.Fs.Lock.release(move guard)
+    if std.sys.Fs.exists(socket) ?? true {
+        if daemon_ping(socket) || !remove_socket(socket) { return 1u8 }
+    }
+    let state = DaemonState {
+        model: Model.new(0u64)
+        cfg: Config.safe()
+        events_path: events_path()
+        shell: ShellPaths { home: home_dir(), path_env: env_or("PATH", "/usr/bin:/bin") }
+        zle: ShellPaths { home: home_dir(), path_env: "", resolve_in_zsh: true }
+        max_request: 32768u64
+    }
+    refresh_config(mut state, true)
+    let listener = try { std.sys.Unix.listen_with_mode(socket, 32i32, 384u32)? } catch { e => {
+        std.sys.Stdio.eprintln("ish daemon: cannot listen on $socket: $e")
+        return 1u8
+    } }
+    defer remove_socket(socket)
+    defer std.sys.Net.close_quiet(move listener)
+    while true {
+        let client = try { std.sys.Unix.accept(listener)? } catch { e => {
+            std.sys.Stdio.eprintln("ish daemon: accept failed: $e")
+            continue
+        } }
+        let maybe_line = read_request_line(client, state.max_request)
+        let stop = false
+        if maybe_line is .Some(line) {
+            stop = line == "STOP"
+            if line != "P" && !stop { refresh_config(mut state, line == "RELOAD") }
+            let reply = handle_request(mut state, line)
+            if reply.len() > 0u64 && !line.starts_with("RZ\t") {
+                // Redraw cancellation closes the client as soon as the input changes.
+                try { std.sys.Net.send(client, reply)? } catch { std.sys.IoError { .. } => state.dropped_replies += 1u64 }
+            }
+        }
+        std.sys.Net.close_quiet(move client)
+        if stop { break }
+    }
+    0u8
+}
+
+pub fn daemon_rpc(socket: str, request: str) -> Option<str> needs { std.sys.Host } {
+    let fd = std.sys.Unix.connect(socket) ?? return Option.None
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$request\n") ?? return Option.None
+    let timeout = if request == "P" { 100u64 } else { 2000u64 }
+    if !wait_readable(fd, timeout) { return Option.None }
+    read_request_line(fd, 32768u64)
+}
+
+pub fn daemon_ping(socket: str) -> bool needs { std.sys.Host } {
+    let reply = daemon_rpc(socket, "P") ?? return false
+    reply == "PONG"
+}

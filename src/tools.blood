@@ -1,0 +1,320 @@
+namespace ish
+
+pub struct ToolVersion {
+    name: str
+    version: str
+    icon: str
+    style: str
+}
+
+@overflow(wrap)
+fn fnv1a64(s: str) -> u64 {
+    let bs: [u8] = s
+    let mut_h: u64 = 14695981039346656037u64
+    for i in 0..bs.len {
+        mut_h = mut_h ^ bs[i].to_u64()
+        mut_h = mut_h * 1099511628211u64
+    }
+    mut_h
+}
+
+fn hex64(v: u64) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 15u64
+        let c = digits[nib..nib + 1u64]
+        out.push(c)
+    }
+    out
+}
+
+fn cache_file_path(tool: str, cwd: str) -> str needs { std.sys.Env } {
+    let key = fnv1a64("${tool}\x1f${cwd}")
+    "${cache_dir()}/tools/${tool}-${hex64(key)}.cache"
+}
+
+fn stat_signature(path: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return "-" }
+    "${st.len}:${st.inode}:${st.modified.ns}"
+}
+
+fn binary_in_path(program: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.len() == 0u64 {
+            continue
+        }
+        let cand = "$dir/$program"
+        let ok = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return std.path.resolve(cand) ?? cand
+        }
+    }
+    if program == "blood" {
+        let fallback = "${home_dir()}/.blood/bin/blood"
+        if executable(fallback) { return std.path.resolve(fallback) ?? fallback }
+    }
+    ""
+}
+
+fn config_fingerprint(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let names = [".tool-versions", "mise.toml", ".mise.toml", ".nvmrc", ".node-version", ".python-version", "pubspec.yaml", "package.json", "bunfig.toml", "pyproject.toml"]
+    let acc = ""
+    let dir = cwd.clone()
+    while dir.len() > 0u64 {
+        for name in names {
+            let cand = "$dir/$name"
+            let sig = stat_signature(cand)
+            if sig != "-" {
+                acc.push("${cand}=${sig};")
+            }
+        }
+        let parent = std.path.parent(dir.clone()) ?? break
+        if parent == dir {
+            break
+        }
+        dir = parent
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0u64 {
+        let global = "$home/.config/mise/config.toml"
+        let sig = stat_signature(global)
+        if sig != "-" {
+            acc.push("${global}=${sig};")
+        }
+    }
+    for name in ["MISE_ENV", "MISE_GLOBAL_CONFIG_FILE", "MISE_CONFIG_FILE", "MISE_PROJECT_ROOT", "MISE_DATA_DIR", "MISE_NODE_VERSION", "MISE_BUN_VERSION", "MISE_PYTHON_VERSION", "MISE_SWIFT_VERSION", "MISE_DART_VERSION", "MISE_BLOOD_VERSION", "VIRTUAL_ENV", "PATH"] {
+        acc.push("${name}=${std.sys.Env.var(name) ?? ""};")
+    }
+    hex64(fnv1a64(acc))
+}
+
+fn tool_fingerprint(tool: str, cfg_fp: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let program = match tool {
+        "dart" => "dart",
+        "node" => "node",
+        "python" => "python",
+        "bun" => "bun",
+        "swift" => "swift",
+        "blood" => "blood",
+        _ => "",
+    }
+    if program.len() == 0u64 {
+        return "invalid"
+    }
+    let bin = binary_in_path(program)
+    let sig = if bin.len() > 0u64 { stat_signature(bin.clone()) } else { "-" }
+    hex64(fnv1a64("${tool}\x1f${bin}\x1f${sig}\x1f${cfg_fp}"))
+}
+
+fn read_cache(tool: str, cwd: str, now: i64, fp: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = cache_file_path(tool, cwd)
+    let ok = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        return Option.None
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return Option.None, std.Malformed { .. } => return Option.None }
+    let parts = text.trim().split("\t")
+    if parts.len() < 3u64 {
+        return Option.None
+    }
+    let expiry = std.num.parse_i64(parts[0]) ?? 0i64
+    if now > expiry {
+        return Option.None
+    }
+    // Automatic invalidation: the stored fingerprint must match the live binary/config state.
+    if parts[2] != fp {
+        return Option.None
+    }
+    Option.Some(parts[1].clone())
+}
+
+fn write_cache(tool: str, cwd: str, version: str, ttl_secs: u64, now: i64, fp: str) -> () needs { std.sys.Env, std.sys.Fs } {
+    let path = cache_file_path(tool, cwd)
+    let dir = std.path.parent(path.clone()) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let expiry = now + ttl_secs.to_i64()
+    let content = "${expiry}\t${version}\t${fp}\n"
+    let _ = try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn run_version(program: str, cwd: str, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--version")
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    if timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, timeout_ms * 1000000u64)
+    }
+    let out = std.sys.Process.run_status(cmd) ?? return Option.None
+    if out.timed_out {
+        return Option.None
+    }
+    match out.status {
+        .Code { code } => if code != 0u8 { return Option.None },
+        _ => return Option.None,
+    }
+    let combined = if out.stdout.trim().len() > 0u64 { out.stdout } else { out.stderr }
+    Option.Some(combined.trim().clone())
+}
+
+fn normalize_version(raw: str) -> str {
+    let text = raw.trim().clone()
+    // Dart: "Dart SDK version: 3.14.3 (stable) ..."
+    if text.contains("Swift version ") {
+        let idx = text.find("Swift version ") ?? 0u64
+        text = text[idx + "Swift version ".len()..].trim().clone()
+    } else if text.contains("version:") {
+        let idx = text.find("version:") ?? 0u64
+        text = text[idx + 8u64..].trim().clone()
+    } else if text.starts_with("blood ") {
+        text = text["blood ".len()..].trim().clone()
+    } else if text.starts_with("Python ") {
+        text = text["Python ".len()..].trim().clone()
+    }
+    let tokens = text.split(" ")
+    if tokens.len() == 0u64 {
+        return ""
+    }
+    let first = tokens[0].trim().clone()
+    let first = if first.starts_with("v") { first[1..].clone() } else { first }
+    if first.len() == 0u64 {
+        return ""
+    }
+    "v${first}"
+}
+
+fn probe_tool(tool: str, timeout_ms: u64, ttl: u64, cwd: str, now: i64, fp: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if ttl > 0u64 {
+        if read_cache(tool, cwd, now, fp) is .Some(v) {
+            if v == "-" {
+                return Option.None
+            }
+            return Option.Some(v)
+        }
+    }
+    let program = match tool {
+        "dart" => "dart",
+        "node" => "node",
+        "python" => "python",
+        "bun" => "bun",
+        "swift" => "swift",
+        "blood" => "blood",
+        _ => return Option.None,
+    }
+    let probe = if tool == "blood" { binary_in_path(program) } else { program }
+    if probe.len() == 0u64 { return Option.None }
+    let raw = match run_version(probe, cwd, timeout_ms) {
+        .Some(r) => r,
+        .None => {
+            if ttl > 0u64 {
+                write_cache(tool, cwd, "-", std.num.min(ttl, 60u64), now, fp)
+            }
+            return Option.None
+        },
+    }
+    let version = normalize_version(raw)
+    if version.len() <= 1u64 {
+        if ttl > 0u64 {
+            write_cache(tool, cwd, "-", std.num.min(ttl, 60u64), now, fp)
+        }
+        return Option.None
+    }
+    if ttl > 0u64 {
+        write_cache(tool, cwd, version.clone(), ttl, now, fp)
+    }
+    Option.Some(version)
+}
+
+pub fn detect_tool_names(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let entries = try { std.sys.Fs.list(cwd)? } catch { std.sys.IoError { .. } => return out }
+    let has_dart = false
+    let has_node = false
+    let has_python = false
+    let has_bun = false
+    let has_swift = false
+    let has_blood = false
+    for e in entries {
+        let name = e.name
+        if name.ends_with(".dart") || name == "pubspec.yaml" || name == "pubspec.yml" {
+            has_dart = true
+        }
+        if name == "bun.lockb" || name == "bun.lock" || name == "bunfig.toml" {
+            has_bun = true
+        }
+        if name.ends_with(".js") || name.ends_with(".ts") || name.ends_with(".mjs") || name.ends_with(".cjs") || name.ends_with(".jsx") || name.ends_with(".tsx") || name == "package.json" || name == "node_modules" {
+            has_node = true
+        }
+        if name.ends_with(".py") || name == "pyproject.toml" || name == "requirements.txt" || name == ".python-version" || name == "Pipfile" {
+            has_python = true
+        }
+        if name.ends_with(".blood") || name == "package.blood" { has_blood = true }
+        if name.ends_with(".swift") || name == "Package.swift" {
+            has_swift = true
+        }
+    }
+    if has_dart { out.push("dart") }
+    if has_bun { out.push("bun") }
+    if has_node && !has_bun { out.push("node") }
+    if has_python { out.push("python") }
+    if has_swift { out.push("swift") }
+    if has_blood { out.push("blood") }
+    out
+}
+
+pub fn detect_tools(cfg: PromptConfig, cwd: str) -> Vec<ToolVersion> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out: Vec<ToolVersion> = Vec.new()
+    if !cfg.tools_enabled {
+        return out
+    }
+    let now = std.time.wall_ns() / 1000000000i64
+    let names = detect_tool_names(cwd)
+    if names.len() == 0u64 { return out }
+    let timer = std.time.Timer.start()
+    let cfg_fp = config_fingerprint(cwd)
+    for name in move names {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= cfg.tool_budget_ms { break }
+        let fp = tool_fingerprint(name, cfg_fp)
+        let spent = timer.elapsed_ms()
+        if spent >= cfg.tool_budget_ms { break }
+        let remaining = cfg.tool_budget_ms - spent
+        match probe_tool(name.clone(), std.num.min(cfg.tool_timeout_ms, remaining), cfg.tool_cache_ttl_secs, cwd, now, fp) {
+            .Some(v) => {
+                if name == "dart" {
+                    out.push(ToolVersion { name, version: v, icon: cfg.dart_icon.clone(), style: "1;34" })
+                } else if name == "node" {
+                    out.push(ToolVersion { name, version: v, icon: cfg.node_icon.clone(), style: "1;32" })
+                } else if name == "python" {
+                    out.push(ToolVersion { name, version: v, icon: cfg.python_icon.clone(), style: "1;33" })
+                } else if name == "blood" {
+                    out.push(ToolVersion { name, version: v, icon: cfg.blood_icon.clone(), style: "1;31" })
+                } else if name == "swift" {
+                    out.push(ToolVersion { name, version: v, icon: cfg.swift_icon.clone(), style: "1;36" })
+                } else {
+                    out.push(ToolVersion { name, version: v, icon: cfg.bun_icon.clone(), style: "1;36" })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+test "normalize versions" {
+    assert normalize_version("Dart SDK version: 3.14.3 (stable) (Tue Dec 8 2026) on macos_arm64") == "v3.14.3"
+    assert normalize_version("v26.15.1") == "v26.15.1"
+    assert normalize_version("Python 3.15.3") == "v3.15.3"
+    assert normalize_version("1.27.5") == "v1.27.5"
+    assert normalize_version("blood 0.0.30 (#abc)") == "v0.0.30"
+    assert normalize_version("Swift version 6.4.4 (swift-6.4.4-release)") == "v6.4.4"
+}
+
+test "tool cache keys distinguish directories and programs" {
+    assert fnv1a64("node\x1f/project-a") != fnv1a64("node\x1f/project-b")
+    assert fnv1a64("node\x1f/project-a") != fnv1a64("python\x1f/project-a")
+}

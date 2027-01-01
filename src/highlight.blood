@@ -1,0 +1,557 @@
+namespace ish
+
+pub struct Span {
+    start: u64
+    end: u64
+    style: str
+}
+
+const STYLE_COMMENT: str = "fg=brightblack"
+const STYLE_STRING: str = "fg=yellow"
+const STYLE_VAR: str = "fg=magenta"
+const STYLE_SUBST: str = "fg=magenta"
+const STYLE_OP: str = "fg=magenta,bold"
+const STYLE_KEYWORD: str = "fg=blue,bold"
+const STYLE_BUILTIN: str = "fg=green,bold"
+const STYLE_COMMAND: str = "fg=green"
+const STYLE_UNKNOWN: str = "fg=red"
+const STYLE_PATH: str = "fg=cyan"
+const STYLE_OPTION: str = "fg=cyan"
+const STYLE_ASSIGN: str = "fg=cyan"
+
+fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+fn is_break(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '|' || b == '&' || b == ';' || b == '<' || b == '>' || b == '(' || b == ')' || b == '{' || b == '}'
+}
+
+fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn is_keyword(word: str) -> bool {
+    match word {
+        "if" | "then" | "else" | "elif" | "fi" | "for" | "while" | "until" | "do" | "done" => true,
+        "case" | "esac" | "function" | "select" | "time" | "coproc" | "repeat" | "in" | "[[" | "]]" => true,
+        "!" | "nocorrect" | "noglob" | "exec" | "command" | "builtin" | "foreach" | "end" => true,
+        _ => false,
+    }
+}
+
+fn is_builtin(word: str) -> bool {
+    match word {
+        "cd" | "echo" | "printf" | "export" | "local" | "typeset" | "declare" | "readonly" => true,
+        "setopt" | "unsetopt" | "unset" | "set" | "alias" | "unalias" | "source" | "." | "history" | "jobs" | "bg" | "fg" => true,
+        "wait" | "kill" | "trap" | "umask" | "ulimit" | "pwd" | "pushd" | "popd" | "dirs" | "read" => true,
+        "test" | "true" | "false" | "return" | "exit" | "eval" | "autoload" | "zmodload" | "bindkey" => true,
+        "zle" | "print" | "whence" | "type" | "which" | "hash" | "rehash" | "disown" | "suspend" => true,
+        "times" | "disable" | "enable" | "emulate" | "getopts" | "let" | "shift" | "break" => true,
+        "continue" | "compadd" | "compdef" | "vared" | "zstyle" | "zparseopts" => true,
+        _ => false,
+    }
+}
+
+fn path_exists(candidate: str) -> bool needs { std.sys.Fs } {
+    if candidate.len() == 0u64 {
+        return false
+    }
+    std.sys.Fs.exists(candidate) ?? false
+}
+
+fn executable(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return false
+    if st.kind == .Symlink {
+        let target = std.sys.Fs.resolve(path) ?? return false
+        let resolved = std.sys.Fs.stat(target) ?? return false
+        return resolved.kind == .File && (resolved.mode & 73u16) != 0u16
+    }
+    st.kind == .File && (st.mode & 73u16) != 0u16
+}
+
+fn command_exists(word: str, cwd: str, path_env: str) -> bool needs { std.sys.Fs } {
+    if is_keyword(word) || is_builtin(word) {
+        return true
+    }
+    if word.contains("/") {
+        if word.starts_with("/") {
+            return executable(word)
+        }
+        return executable("$cwd/$word")
+    }
+    for dir in path_env.split(":") {
+        if dir.len() == 0u64 {
+            continue
+        }
+        if executable("$dir/$word") {
+            return true
+        }
+    }
+    false
+}
+
+fn expand_home(p: str, home: str) -> str {
+    if p == "~" {
+        return home.clone()
+    }
+    if p.starts_with("~/") && home.len() > 0u64 {
+        return "$home${p[1..]}"
+    }
+    p.clone()
+}
+
+pub struct ShellPaths {
+    home: str
+    path_env: str
+    resolve_in_zsh: bool = false
+}
+
+pub fn highlight(line: str, cwd: str, shell: ShellPaths) -> Vec<Span> needs { std.sys.Fs } {
+    let spans: Vec<Span> = Vec.new()
+    let bs: [u8] = line
+    let n = bs.len
+    let i: u64 = 0u64
+    let cmd_pos = true
+    let redirect_target = false
+    while i < n {
+        let b = bs[i]
+        if b == '\n' {
+            cmd_pos = true
+            redirect_target = false
+            i += 1u64
+            continue
+        }
+        if is_space(b) {
+            i += 1u64
+            continue
+        }
+        // Comment starts at a word boundary and runs to the end of its line.
+        let prev_delim = i == 0u64 || is_space(bs[i - 1u64]) || bs[i - 1u64] == '\n' || bs[i - 1u64] == ';' || bs[i - 1u64] == '&' || bs[i - 1u64] == '|' || bs[i - 1u64] == '(' || bs[i - 1u64] == '{'
+        if b == '#' && prev_delim {
+            let j = i
+            while j < n && bs[j] != '\n' { j += 1u64 }
+            spans.push(Span { start: i, end: j, style: STYLE_COMMENT })
+            i = j
+            continue
+        }
+        // Operators.
+        if b == '|' || b == '&' || b == ';' || b == '(' || b == ')' || b == '{' || b == '}' || b == '<' || b == '>' {
+            let start = i
+            i += 1u64
+            if i < n {
+                let nb = bs[i]
+                let double = (b == '|' && (nb == '|' || nb == '&')) || (b == '&' && (nb == '&' || nb == '>')) || (b == ';' && (nb == ';' || nb == '|')) || (b == '<' && (nb == '<' || nb == '>' || nb == '&')) || (b == '>' && (nb == '>' || nb == '&' || nb == '|'))
+                if double {
+                    i += 1u64
+                    if b == '<' && nb == '<' && i < n && bs[i] == '<' {
+                        i += 1u64
+                    } else if b == '&' && nb == '>' && i < n && bs[i] == '>' {
+                        i += 1u64
+                    }
+                }
+            }
+            spans.push(Span { start, end: i, style: STYLE_OP })
+            let last = bs[i - 1u64]
+            let first = bs[start]
+            if first == '<' || first == '>' || (first == '&' && last == '>') {
+                redirect_target = true
+            } else {
+                redirect_target = false
+                if first != ')' && first != '}' {
+                    cmd_pos = true
+                }
+            }
+            continue
+        }
+        // Word.
+        let start = i
+        let has_special = false
+        while i < n && !is_break(bs[i]) {
+            let c = bs[i]
+            if c == '\'' {
+                has_special = true
+                i += 1u64
+                while i < n && bs[i] != '\'' { i += 1u64 }
+                if i < n { i += 1u64 }
+            } else if c == '"' {
+                has_special = true
+                i += 1u64
+                while i < n && bs[i] != '"' {
+                    if bs[i] == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+                }
+                if i < n { i += 1u64 }
+            } else if c == '\\' {
+                has_special = true
+                if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            } else if c == '$' {
+                has_special = true
+                i = skip_dollar(bs, i, n)
+            } else if c == '`' {
+                has_special = true
+                i += 1u64
+                while i < n && bs[i] != '`' {
+                    if bs[i] == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+                }
+                if i < n { i += 1u64 }
+            } else {
+                i += 1u64
+            }
+        }
+        let end = i
+        if end == start {
+            i += 1u64
+            continue
+        }
+        let word = line[start..end].clone()
+        // File-descriptor prefix of a redirection, e.g. the "2" in 2>&1.
+        if all_digits(word) && i < n && (bs[i] == '<' || bs[i] == '>') {
+            spans.push(Span { start, end, style: STYLE_OP })
+            continue
+        }
+        // Assignment NAME=value at command position: highlight the name even when the
+        // value contains quotes, variables or command substitutions.
+        if cmd_pos && find_byte(word, '=') is .Some(eq) {
+            if eq > 0u64 && valid_ident(word[0..eq]) {
+                spans.push(Span { start, end: start + eq + 1u64, style: STYLE_ASSIGN })
+                if eq + 1u64 < word.len() {
+                    if has_special_value(word[eq + 1u64..]) {
+                        emit_special_spans(line, bs, start + eq + 1u64, end, mut spans)
+                    }
+                }
+                continue
+            }
+        }
+        if has_special {
+            emit_special_spans(line, bs, start, end, mut spans)
+            if cmd_pos && !redirect_target {
+                cmd_pos = false
+            }
+            if redirect_target {
+                redirect_target = false
+            }
+            continue
+        }
+        if redirect_target {
+            let target = expand_home(word, shell.home)
+            let exists = if target.starts_with("/") { path_exists(target) } else { path_exists("$cwd/$target") }
+            let style = if exists { STYLE_PATH } else { STYLE_STRING }
+            spans.push(Span { start, end, style })
+            redirect_target = false
+            continue
+        }
+        if cmd_pos {
+            let style = if is_keyword(word) {
+                STYLE_KEYWORD
+            } else if shell.resolve_in_zsh {
+                "command"
+            } else if is_builtin(word) {
+                STYLE_BUILTIN
+            } else if command_exists(word, cwd, shell.path_env) {
+                STYLE_COMMAND
+            } else {
+                STYLE_UNKNOWN
+            }
+            spans.push(Span { start, end, style })
+            // Keywords that introduce a command still expect a command next.
+            if !(words_keep_cmd_pos(word)) {
+                cmd_pos = false
+            }
+            continue
+        }
+        // Argument.
+        if word.len() > 1u64 && word.starts_with("-") {
+            spans.push(Span { start, end, style: STYLE_OPTION })
+        } else if looks_like_path(word) {
+            let target = expand_home(word, shell.home)
+            let exists = if target.starts_with("/") { path_exists(target) } else { path_exists("$cwd/$target") }
+            if exists {
+                spans.push(Span { start, end, style: STYLE_PATH })
+            }
+        }
+    }
+    // Spans are emitted in source order. Advance one cursor across the UTF-8 bytes.
+    let out: Vec<Span> = Vec.new()
+    let byte = 0u64
+    let chars = 0u64
+    for sp in move spans {
+        if sp.end <= sp.start { continue }
+        while byte < sp.start {
+            if (bs[byte] & 0xC0) != 0x80 { chars += 1u64 }
+            byte += 1u64
+        }
+        let begin = chars
+        while byte < sp.end {
+            if (bs[byte] & 0xC0) != 0x80 { chars += 1u64 }
+            byte += 1u64
+        }
+        out.push(Span { start: begin, end: chars, style: sp.style })
+    }
+    out
+}
+
+fn words_keep_cmd_pos(word: str) -> bool {
+    word == "then" || word == "do" || word == "else" || word == "elif" || word == "if" || word == "while" || word == "until" || word == "time" || word == "!" || word == "exec" || word == "command" || word == "builtin" || word == "nocorrect" || word == "noglob" || word == "coproc" || word == "foreach" || word == "repeat"
+}
+
+fn valid_ident(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let bs: [u8] = s
+    let first = bs[0]
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+        return false
+    }
+    for b in bs {
+        if !is_ident_char(b) { return false }
+    }
+    true
+}
+
+fn is_upper_ident(s: str) -> bool {
+    if !valid_ident(s) { return false }
+    let bs: [u8] = s
+    let has_alpha = false
+    for b in bs {
+        if b >= 'a' && b <= 'z' { return false }
+        if b >= 'A' && b <= 'Z' { has_alpha = true }
+    }
+    has_alpha
+}
+
+fn has_special_value(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\'' || b == '"' || b == '$' || b == '`' || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+fn looks_like_path(word: str) -> bool {
+    word.starts_with("/") || word.starts_with("./") || word.starts_with("../") || word.starts_with("~/") || word.contains("/")
+}
+
+fn all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let bs: [u8] = s
+    for b in bs {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn find_byte(s: str, target: u8) -> Option<u64> {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        if bs[i] == target {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+fn skip_dollar(bs: [u8], i: u64, n: u64) -> u64 {
+    if i + 1u64 >= n {
+        return i + 1u64
+    }
+    let nb = bs[i + 1u64]
+    if nb == '\'' {
+        // ANSI-C quoting: $'...'
+        let j = i + 2u64
+        while j < n && bs[j] != '\'' {
+            if bs[j] == '\\' && j + 1u64 < n { j += 2u64 } else { j += 1u64 }
+        }
+        if j < n { j += 1u64 }
+        return j
+    }
+    if nb == '(' {
+        return skip_balanced(bs, i + 1u64, n, '(', ')')
+    }
+    if nb == '{' {
+        return skip_balanced(bs, i + 1u64, n, '{', '}')
+    }
+    if nb == '#' || (nb >= '0' && nb <= '9') || nb == '?' || nb == '$' || nb == '!' || nb == '@' || nb == '*' || nb == '-' {
+        return i + 2u64
+    }
+    if is_ident_char(nb) {
+        let j = i + 2u64
+        while j < n && is_ident_char(bs[j]) { j += 1u64 }
+        return j
+    }
+    i + 1u64
+}
+
+fn skip_balanced(bs: [u8], open_idx: u64, n: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let depth: u64 = 0u64
+    let j = open_idx
+    let in_single = false
+    let in_double = false
+    while j < n {
+        let c = bs[j]
+        if in_single {
+            if c == '\'' { in_single = false }
+            j += 1u64
+            continue
+        }
+        if in_double {
+            if c == '\\' && j + 1u64 < n { j += 2u64; continue }
+            if c == '"' { in_double = false }
+            j += 1u64
+            continue
+        }
+        if c == '\\' && j + 1u64 < n {
+            j += 2u64
+            continue
+        }
+        if c == '\'' { in_single = true; j += 1u64; continue }
+        if c == '"' { in_double = true; j += 1u64; continue }
+        if c == open_ch {
+            depth += 1u64
+        } else if c == close_ch {
+            depth -= 1u64
+            if depth == 0u64 {
+                return j + 1u64
+            }
+        }
+        j += 1u64
+    }
+    n
+}
+
+fn emit_special_spans(line: str, bs: [u8], start: u64, end: u64, mut spans: Vec<Span>) {
+    let n = end
+    let i = start
+    while i < n {
+        let c = bs[i]
+        if c == '\'' {
+            let s = i
+            i += 1u64
+            while i < n && bs[i] != '\'' { i += 1u64 }
+            if i < n { i += 1u64 }
+            spans.push(Span { start: s, end: i, style: STYLE_STRING })
+        } else if c == '"' {
+            let s = i
+            i += 1u64
+            while i < n && bs[i] != '"' {
+                if bs[i] == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            }
+            if i < n { i += 1u64 }
+            spans.push(Span { start: s, end: i, style: STYLE_STRING })
+        } else if c == '$' {
+            let s = i
+            let next = skip_dollar(bs, i, n)
+            let first_after = if i + 1u64 < n { bs[i + 1u64] } else { ' ' }
+            let style = if first_after == '\'' { STYLE_STRING } else if first_after == '(' || first_after == '{' { STYLE_SUBST } else { STYLE_VAR }
+            i = next
+            spans.push(Span { start: s, end: i, style })
+        } else if c == '`' {
+            let s = i
+            i += 1u64
+            while i < n && bs[i] != '`' {
+                if bs[i] == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            }
+            if i < n { i += 1u64 }
+            spans.push(Span { start: s, end: i, style: STYLE_SUBST })
+        } else if c == '\\' {
+            let s = i
+            if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            spans.push(Span { start: s, end: i, style: STYLE_OPTION })
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+fn format_spans(spans: Vec<Span>) -> str {
+    let out = ""
+    for i in 0..spans.len() {
+        if i > 0u64 { out.push("\t") }
+        let sp = spans[i]
+        out.push("${sp.start},${sp.end},${sp.style}")
+    }
+    out
+}
+
+pub fn spans_to_zsh(spans: Vec<Span>) -> str {
+    let out = ""
+    for i in 0..spans.len() {
+        if i > 0u64 { out.push(" ") }
+        let sp = spans[i]
+        out.push("${sp.start} ${sp.end} ${sp.style}")
+    }
+    out
+}
+
+test "highlight simple command with args" {
+    provide { std.sys.Fs.Empty } {
+        let spans = highlight("git status --short", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" })
+        assert spans.len() >= 2u64
+        assert spans[0].start == 0u64
+        let formatted = format_spans(spans)
+        assert formatted.contains(",")
+    }
+}
+
+test "highlight comment and strings" {
+    provide { std.sys.Fs.Empty } {
+        let spans = highlight("echo 'hi there' # note", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" })
+        let f = format_spans(spans)
+        assert f.contains("fg=brightblack")
+        assert f.contains("fg=yellow")
+    }
+}
+
+test "highlight operator and variable" {
+    provide { std.sys.Fs.Empty } {
+        let spans = highlight("echo $$HOME | cat", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" })
+        let f = format_spans(spans)
+        assert f.contains("fg=magenta")
+        assert f.contains("fg=magenta,bold")
+    }
+}
+
+test "byte to char offsets with unicode" {
+    provide { std.sys.Fs.Empty } {
+        let spans = highlight("echo 'ñandú' | ls", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" })
+        let f = format_spans(spans)
+        assert f.contains("5,12,fg=yellow")
+        assert f.contains("13,14,fg=magenta,bold")
+        assert spans[3].start == 15u64
+    }
+}
+
+test "fd redirection highlighted as operator" {
+    provide { std.sys.Fs.Empty } {
+        let spans = highlight("ls 2>&1", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" })
+        let f = format_spans(spans)
+        assert f.contains("3,4,fg=magenta,bold")
+    }
+}
+
+test "assignment only at command position" {
+    provide { std.sys.Fs.Empty } {
+        let a = format_spans(highlight("echo PATH=/x", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" }))
+        assert !a.contains("0,3,fg=cyan")
+        let b = format_spans(highlight("x=$((1+2)) y=\"s\"", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" }))
+        assert b.contains("0,2,fg=cyan")
+        assert b.contains("11,13,fg=cyan")
+        assert b.contains("fg=yellow")
+    }
+}
+
+test "comments stop at newline" {
+    provide { std.sys.Fs.Empty } {
+        let f = format_spans(highlight("echo hi # c\necho there", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" }))
+        assert f.contains("8,11,fg=brightblack")
+        assert f.contains("12,16,fg=green")
+    }
+}
+
+test "fd redirect operators" {
+    provide { std.sys.Fs.Empty } {
+        let f = format_spans(highlight("exec 4<&0", "/tmp", ShellPaths { home: "/Users/x", path_env: "/usr/bin:/bin" }))
+        assert f.contains("5,6,fg=magenta,bold")
+        assert f.contains("6,8,fg=magenta,bold")
+    }
+}

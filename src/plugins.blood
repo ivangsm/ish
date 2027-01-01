@@ -1,0 +1,515 @@
+namespace ish
+
+pub struct PluginSpec {
+    name: str
+    url: str
+    source: str
+    rev: str = ""
+}
+
+pub struct PluginLock {
+    name: str
+    path: str
+    source: str
+    commit: str
+    url: str = ""
+}
+
+fn valid_plugin_name(name: str) -> bool {
+    if name.len() == 0u64 || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    let bs: [u8] = name
+    for b in bs {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_source(source: str) -> bool {
+    if source.len() == 0u64 {
+        return true
+    }
+    if source.starts_with("/") || source.contains("..") {
+        return false
+    }
+    let bs: [u8] = source
+    for b in bs {
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_rev(rev: str) -> bool {
+    if rev.len() == 0u64 {
+        return true
+    }
+    if rev.starts_with("-") || rev.contains("..") {
+        return false
+    }
+    let bs: [u8] = rev
+    for b in bs {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_commit(commit: str) -> bool {
+    if commit.len() != 40u64 && commit.len() != 64u64 { return false }
+    let bytes: [u8] = commit
+    for b in bytes {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+fn plugin_table_valid(root: toml.Value) -> bool {
+    if root is .Table { entries } {
+        for field in entries {
+            if field.key != "plugin" { return false }
+        }
+    } else { return false }
+    if root.get("plugin").is_some() && root.get_array("plugin").is_none() { return false }
+    true
+}
+
+fn fields_valid(item: toml.Value, is_lock: bool) -> bool {
+    if item is .Table { entries } {
+        for field in entries {
+            let allowed = if is_lock {
+                field.key == "name" || field.key == "path" || field.key == "source" || field.key == "commit" || field.key == "url"
+            } else {
+                field.key == "name" || field.key == "url" || field.key == "source" || field.key == "rev"
+            }
+            if !allowed || item.get_str(field.key).is_none() { return false }
+        }
+        true
+    } else { false }
+}
+
+fn valid_url(url: str) -> bool {
+    if url.len() == 0u64 || url.starts_with("-") { return false }
+    let bytes: [u8] = url
+    for b in bytes { if b < 0x20u8 || b == 0x7fu8 { return false } }
+    true
+}
+
+pub fn parse_manifest(text: str) -> Vec<PluginSpec> fails { std.Malformed } {
+    let root = try { toml.parse(text)? } catch { toml.Error { .. } => fail std.Malformed { at: 0u64 } }
+    if !plugin_table_valid(root) { fail std.Malformed { at: 0u64 } }
+    let out: Vec<PluginSpec> = Vec.new()
+    let arr = root.get_array("plugin")
+    if arr is .Some(items) {
+        for item in move items {
+            if !fields_valid(item, false) { fail std.Malformed { at: 0u64 } }
+            let name = item.get_str("name") ?? ""
+            let url = item.get_str("url") ?? ""
+            let source = item.get_str("source") ?? ""
+            let rev = item.get_str("rev") ?? ""
+            if url.len() == 0u64 || url.starts_with("-") || !valid_plugin_name(name) || !valid_source(source) || !valid_rev(rev) {
+                fail std.Malformed { at: 0u64 }
+            }
+            for prior in out {
+                if prior.name == name { fail std.Malformed { at: 0u64 } }
+            }
+            let url_ok = true
+            let ub: [u8] = url
+            for b in ub {
+                if b == '\n' || b == '\r' || b < 0x20u8 {
+                    url_ok = false
+                }
+            }
+            if !url_ok {
+                fail std.Malformed { at: 0u64 }
+            }
+            out.push(PluginSpec { name, url, source, rev })
+        }
+    }
+    out
+}
+
+pub fn load_manifest(path: str) -> Vec<PluginSpec> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return Vec.new()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    parse_manifest(text)?
+}
+
+pub fn parse_lock(text: str) -> Vec<PluginLock> fails { std.Malformed } {
+    let root = try { toml.parse(text)? } catch { toml.Error { .. } => fail std.Malformed { at: 0u64 } }
+    if !plugin_table_valid(root) { fail std.Malformed { at: 0u64 } }
+    let out: Vec<PluginLock> = Vec.new()
+    let arr = root.get_array("plugin")
+    if arr is .Some(items) {
+        for item in move items {
+            if !fields_valid(item, true) { fail std.Malformed { at: 0u64 } }
+            let name = item.get_str("name") ?? ""
+            let path = item.get_str("path") ?? ""
+            let source = item.get_str("source") ?? ""
+            let commit = item.get_str("commit") ?? ""
+            let url = item.get_str("url") ?? ""
+            if !valid_plugin_name(name) || path.len() == 0u64 || source.len() == 0u64 || !valid_source(source) || !valid_commit(commit) || (url.len() > 0u64 && !valid_url(url)) {
+                fail std.Malformed { at: 0u64 }
+            }
+            for prior in out {
+                if prior.name == name { fail std.Malformed { at: 0u64 } }
+            }
+            out.push(PluginLock { name, path, source, commit, url })
+        }
+    }
+    out
+}
+
+pub fn load_lock(path: str) -> Vec<PluginLock> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return Vec.new()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    parse_lock(text)?
+}
+
+pub fn toml_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$escaped\""
+}
+
+pub fn render_lock(locks: Vec<PluginLock>) -> str {
+    let out = "# Generated by ish. Do not edit.\n"
+    for l in locks {
+        out.push("[[plugin]]\n")
+        out.push("name = ${toml_quote(l.name)}\n")
+        out.push("path = ${toml_quote(l.path)}\n")
+        out.push("source = ${toml_quote(l.source)}\n")
+        out.push("commit = ${toml_quote(l.commit)}\n")
+        out.push("url = ${toml_quote(l.url)}\n\n")
+    }
+    out
+}
+
+fn run_git(args: Vec<str>, cwd: str) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out = std.sys.Process.run_status(cmd) ?? return Option.None
+    match out.status {
+        .Code { code } => if code == 0u8 { Option.Some(out) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+pub fn plugin_dir_for(plugins_root: str, name: str) -> str {
+    "$plugins_root/$name"
+}
+
+fn normalized_url(url: str) -> str needs { std.sys.Fs } {
+    // Existing local paths need a stable absolute origin; remote URLs stay literal.
+    if url.contains("://") || url.contains(":") { return url.clone() }
+    std.path.resolve(url) ?? url.clone()
+}
+
+fn same_origin(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    if a.contains(":") || b.contains(":") { return false }
+    let left = std.path.resolve(a) ?? return false
+    let right = std.path.resolve(b) ?? return false
+    left == right
+}
+
+fn tracked_source(path: str, source: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists("$path/$source") ?? false) || (std.sys.Fs.exists("$path/$source.zwc") ?? true) { return false }
+    let entry = run_git(["--literal-pathspecs", "ls-tree", "HEAD", "--", source.clone()], path) ?? return false
+    (entry.stdout.starts_with("100644 blob ") || entry.stdout.starts_with("100755 blob ")) && entry.stdout.ends_with("\t$source\n")
+}
+
+fn prepare(spec: PluginSpec, plugins_root: str, pinned: str) -> Option<PluginLock> needs { std.sys.Fs, std.sys.Process } {
+    if !valid_plugin_name(spec.name) || !valid_url(spec.url) || !valid_source(spec.source) || !valid_rev(spec.rev) { return Option.None }
+    std.sys.Fs.make_dir_all(plugins_root) ?? return Option.None
+    let root = std.path.resolve(plugins_root) ?? return Option.None
+    let stage = std.r#test.TempDir.new_in(root, "ish-stage") ?? return Option.None
+    defer std.r#test.TempDir.close_quiet(move stage)
+    let dest = "${stage.path()}/repo"
+    let origin_url = normalized_url(spec.url)
+    let clone = run_git(["clone", "--quiet", "--", origin_url.clone(), dest.clone()], "")
+    if clone.is_none() { return Option.None }
+    let revision = pinned.clone()
+    if revision.len() == 0u64 { revision = if spec.rev.len() == 0u64 { "HEAD" } else { spec.rev.clone() } }
+    let co = run_git(["checkout", "--quiet", "--detach", revision.clone()], dest)
+    if co.is_none() && pinned.len() == 0u64 && spec.rev.len() > 0u64 {
+        co = run_git(["checkout", "--quiet", "--detach", "origin/$revision"], dest)
+    }
+    if co.is_none() { return Option.None }
+    let head = run_git(["rev-parse", "--verify", "HEAD"], dest)
+    if head.is_none() { return Option.None }
+    let commit = (head ?? return Option.None).stdout.trim().clone()
+    if !valid_commit(commit) || (pinned.len() > 0u64 && commit != pinned) { return Option.None }
+    let source = spec.source.clone()
+    if source.len() == 0u64 { source = auto_source(dest) }
+    if source.len() == 0u64 || !valid_source(source) { return Option.None }
+    if !tracked_source(dest, source) { return Option.None }
+    let final_dir = "$root/${spec.name}-$commit"
+    if !(std.sys.Fs.exists(final_dir) ?? false) {
+        std.sys.Fs.rename(dest, final_dir) ?? return Option.None
+    }
+    let candidate = PluginLock { name: spec.name.clone(), path: final_dir.clone(), source: source.clone(), commit: commit.clone(), url: origin_url.clone() }
+    if !plugin_verified(candidate) { return Option.None }
+    Option.Some(PluginLock { name: spec.name.clone(), path: final_dir, source, commit, url: origin_url })
+}
+
+pub fn install(spec: PluginSpec, plugins_root: str) -> Option<PluginLock> needs { std.sys.Fs, std.sys.Process } {
+    prepare(spec, plugins_root, "")
+}
+
+fn auto_source(dest: str) -> str needs { std.sys.Fs } {
+    let candidates = ["zsh-autosuggestions.zsh", "fast-syntax-highlighting.plugin.zsh", "plugin.zsh"]
+    for c in candidates {
+        if std.sys.Fs.exists("$dest/$c") ?? false {
+            return c.clone()
+        }
+    }
+    let entries = try { std.sys.Fs.list(dest)? } catch { std.sys.IoError { .. } => return "" }
+    let plugin_files: Vec<str> = Vec.new()
+    for e in entries {
+        if e.name.ends_with(".plugin.zsh") {
+            plugin_files.push(e.name.clone())
+        }
+    }
+    if plugin_files.len() > 0u64 {
+        plugin_files.sort()
+        return plugin_files[0].clone()
+    }
+    ""
+}
+
+fn apply_plugins(manifest_path: str, lock_path: str, plugins_root: str, updating: bool, mut out_lines: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(manifest_path) ?? false) { out_lines.push("  manifest missing; lock unchanged"); return false }
+    let specs = load_manifest(manifest_path) ?? return false
+    let old = load_lock(lock_path) ?? return false
+    let locks: Vec<PluginLock> = Vec.new()
+    for original in move specs {
+        let spec = original
+        let name = spec.name.clone()
+        let pinned = ""
+        if !updating {
+            for l in old {
+                if l.name == name {
+                    if l.url.len() == 0u64 {
+                        let origin = run_git(["config", "--get", "remote.origin.url"], l.path) ?? return false
+                        if !same_origin(origin.stdout.trim(), spec.url) { out_lines.push("  $name -> lock origin differs; update required"); return false }
+                    } else if !same_origin(l.url, spec.url) { out_lines.push("  $name -> lock origin differs; update required"); return false }
+                    if spec.source.len() > 0u64 && l.source != spec.source { out_lines.push("  $name -> lock source differs; update required"); return false }
+                    if spec.source.len() == 0u64 { spec.source = l.source.clone() }
+                    pinned = l.commit.clone()
+                }
+            }
+        }
+        match prepare(spec, plugins_root, pinned) {
+            .Some(l) => {
+                let shortlen = std.num.min(8u64, l.commit.len())
+                out_lines.push("  $name -> ${l.commit[0..shortlen]}")
+                locks.push(l)
+            },
+            .None => { out_lines.push("  $name -> FAILED; lock unchanged"); return false },
+        }
+    }
+    let lock_dir = std.path.parent(lock_path) ?? "."
+    std.sys.Fs.make_dir_all(lock_dir) ?? return false
+    let text = render_lock(locks)
+    if std.sys.Fs.exists(lock_path) ?? false {
+        let current = std.sys.Fs.read_text(lock_path) ?? return false
+        if current == text { return true }
+        let bytes: [u8] = current
+        std.sys.Fs.write_atomic("$lock_path.previous", bytes) ?? return false
+    }
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(lock_path, bytes) ?? return false
+    true
+}
+
+pub fn install_all(manifest_path: str, lock_path: str, plugins_root: str, mut out_lines: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.parent(lock_path) ?? "."
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let guard = std.sys.Fs.lock_path("$lock_path.guard") ?? return false
+    let ok = apply_plugins(manifest_path, lock_path, plugins_root, false, mut out_lines)
+    std.sys.Fs.Lock.release(move guard)
+    ok
+}
+
+pub fn update_all(manifest_path: str, lock_path: str, plugins_root: str, mut out_lines: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.parent(lock_path) ?? "."
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let guard = std.sys.Fs.lock_path("$lock_path.guard") ?? return false
+    let ok = apply_plugins(manifest_path, lock_path, plugins_root, true, mut out_lines)
+    std.sys.Fs.Lock.release(move guard)
+    ok
+}
+
+pub fn plugin_verified(l: PluginLock) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !valid_commit(l.commit) || !valid_source(l.source) || l.source.len() == 0u64 { return false }
+    if !tracked_source(l.path, l.source) { return false }
+    // Porcelain v2 includes HEAD and the tracked worktree status in one process.
+    let status = run_git(["status", "--porcelain=v2", "--branch", "--untracked-files=no"], l.path) ?? return false
+    if !status.stdout.starts_with("# branch.oid ${l.commit}\n") { return false }
+    for line in status.stdout.split("\n") {
+        if line.len() > 0u64 && !line.starts_with("# ") { return false }
+    }
+    if l.url.len() > 0u64 {
+        let origin = run_git(["config", "--get", "remote.origin.url"], l.path) ?? return false
+        if !same_origin(origin.stdout.trim(), l.url) { return false }
+    }
+    true
+}
+
+fn rollback_locked(lock_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let previous = "$lock_path.previous"
+    let locks = load_lock(previous) ?? return false
+    if !(std.sys.Fs.exists(previous) ?? false) { return false }
+    for l in locks { if !plugin_verified(l) { return false } }
+    let text = std.sys.Fs.read_text(previous) ?? return false
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(lock_path, bytes) ?? return false
+    true
+}
+
+pub fn rollback_plugins(lock_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.parent(lock_path) ?? "."
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let guard = std.sys.Fs.lock_path("$lock_path.guard") ?? return false
+    let ok = rollback_locked(lock_path)
+    std.sys.Fs.Lock.release(move guard)
+    ok
+}
+
+pub fn load_lines(lock_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = Vec.new()
+    let locks = load_lock(lock_path)?
+    for l in locks {
+        if !plugin_verified(l) { fail std.Malformed { at: 0u64 } }
+        let target = "${l.path}/${l.source}"
+        if std.sys.Fs.exists(target)? {
+            out.push("source ${zsh_single_quote(target)}")
+        }
+    }
+    out
+}
+
+pub fn zsh_single_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+pub fn add_plugin(manifest_path: str, spec: PluginSpec) -> bool needs { std.sys.Fs } {
+    let PluginSpec { name, url, source, rev } = spec
+    if !valid_plugin_name(name) || url.len() == 0u64 || url.starts_with("-") || !valid_source(source) || !valid_rev(rev) {
+        return false
+    }
+    let ub: [u8] = url
+    for b in ub {
+        if b == '\n' || b == '\r' || b < 0x20u8 {
+            return false
+        }
+    }
+    let dir = std.path.parent(manifest_path) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return false }
+    let existing = if std.sys.Fs.exists(manifest_path) ?? false {
+        std.sys.Fs.read_text(manifest_path) ?? return false
+    } else {
+        "# ish plugin manifest\n"
+    }
+    let prior = parse_manifest(existing) ?? return false
+    for p in prior {
+        if p.name == name {
+            return false
+        }
+    }
+    let out = existing.clone()
+    if out.len() > 0u64 && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push("\n[[plugin]]\n")
+    out.push("name = ${toml_quote(name)}\n")
+    out.push("url = ${toml_quote(normalized_url(url))}\n")
+    out.push("source = ${toml_quote(source)}\n")
+    if rev.len() > 0u64 {
+        out.push("rev = ${toml_quote(rev)}\n")
+    }
+    let _ = try { std.sys.write_text(manifest_path, out)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+test "parse plugin manifest" {
+    let text = "[[plugin]]\nname = \"zsh-autosuggestions\"\nurl = \"https://github.com/zsh-users/zsh-autosuggestions\"\nsource = \"zsh-autosuggestions.zsh\"\n"
+    let specs = parse_manifest(text) ?? Vec.new()
+    assert specs.len() == 1u64
+    assert specs[0].name == "zsh-autosuggestions"
+    assert specs[0].source == "zsh-autosuggestions.zsh"
+    let l = parse_lock("[[plugin]]\nname = \"x\"\npath = \"/p\"\nsource = \"s.zsh\"\ncommit = \"0123456789012345678901234567890123456789\"\n") ?? Vec.new()
+    assert l.len() == 1u64
+    assert l[0].commit == "0123456789012345678901234567890123456789"
+}
+
+test "render lock roundtrip" {
+    let l: Vec<PluginLock> = Vec.new()
+    l.push(PluginLock { name: "a", path: "/x/a", source: "a.zsh", commit: "0123456789012345678901234567890123456789" })
+    let text = render_lock(l)
+    let back = parse_lock(text) ?? Vec.new()
+    assert back.len() == 1u64
+    assert back[0].path == "/x/a"
+    assert back[0].commit == "0123456789012345678901234567890123456789"
+}
+
+test "shell quote" {
+    assert zsh_single_quote("/a/b") == "'/a/b'"
+    assert zsh_single_quote("it's") == "'it'\\''s'"
+    assert zsh_single_quote("ñ'é") == "'ñ'\\''é'"
+}
+
+test "manifest rejects unsafe names and sources" {
+    let text = "[[plugin]]\nname = \"../evil\"\nurl = \"/tmp/x\"\nsource = \"a.zsh\"\n[[plugin]]\nname = \"good\"\nurl = \"/tmp/x\"\nsource = \"../escape.zsh\"\n[[plugin]]\nname = \"ok\"\nurl = \"/tmp/x\"\nsource = \"ok.zsh\"\n"
+    let specs = parse_manifest(text) ?? Vec.new()
+    assert specs.len() == 0u64
+}
+
+test "invalid toml manifest fails" {
+    let specs = parse_manifest("[[plugin]\nname = \"x\"\n") ?? Vec.new()
+    assert specs.len() == 0u64
+    let bad = try { parse_manifest("[[plugin]\n")?; false } catch { std.Malformed { .. } => true }
+    assert bad
+}
+
+test "toml quote escapes controls" {
+    let q = toml_quote("a\nb\tc\\d\"e")
+    assert q == "\"a\\nb\\tc\\\\d\\\"e\""
+}
+
+
+test "plugin manifest and lock reject invalid shapes" {
+    let bad_root = try { parse_manifest("plugin = 1\n")?; false } catch { std.Malformed { .. } => true }
+    assert bad_root
+    let bad_source = try { parse_manifest("[[plugin]]\nname = \"x\"\nurl = \"repo\"\nsource = 42\n")?; false } catch { std.Malformed { .. } => true }
+    assert bad_source
+    let bad_field = try { parse_manifest("[[plugin]]\nname = \"x\"\nurl = \"repo\"\nrevision = \"main\"\n")?; false } catch { std.Malformed { .. } => true }
+    assert bad_field
+    let bad_lock = try { parse_lock("plugin = \"bad\"\n")?; false } catch { std.Malformed { .. } => true }
+    assert bad_lock
+}
+
+test "remote origins are never converted into local paths" {
+    provide { std.sys.Fs.Empty } {
+        assert normalized_url("https://example.invalid/p.git") == "https://example.invalid/p.git"
+        assert normalized_url("git@example.invalid:s/p.git") == "git@example.invalid:s/p.git"
+    }
+}

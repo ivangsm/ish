@@ -1,0 +1,6 @@
+Package {
+    name: "ish"
+    version: "1.0.0"
+    entry: "ish.main"
+    deps: [Dep { name: "toml", source: .Blood }]
+}

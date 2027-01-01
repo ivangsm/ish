@@ -1,0 +1,93 @@
+namespace ish
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    env_or("HOME", ".")
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    match xdg {
+        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${home_dir()}/.config/ish" },
+        .None => "${home_dir()}/.config/ish",
+    }
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME")
+    match xdg {
+        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${home_dir()}/.local/share/ish" },
+        .None => "${home_dir()}/.local/share/ish",
+    }
+}
+
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME")
+    match xdg {
+        .Some(v) => if v.len() > 0u64 { "$v/ish" } else { "${home_dir()}/.cache/ish" },
+        .None => "${home_dir()}/.cache/ish",
+    }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ISH_CONFIG") is .Some(p) && p.len() > 0u64 {
+        return p
+    }
+    "${config_dir()}/config.toml"
+}
+
+pub fn plugins_manifest_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ISH_PLUGINS_CONFIG") is .Some(p) && p.len() > 0u64 {
+        return p
+    }
+    "${config_dir()}/plugins.toml"
+}
+
+pub fn plugins_lock_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ISH_PLUGINS_LOCK") is .Some(p) && p.len() > 0u64 {
+        return p
+    }
+    "${data_dir()}/plugins.lock.toml"
+}
+
+pub fn plugins_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ISH_PLUGINS_DIR") is .Some(p) && p.len() > 0u64 {
+        return p
+    }
+    "${data_dir()}/plugins"
+}
+
+pub fn events_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ISH_EVENTS") is .Some(p) && p.len() > 0u64 {
+        return p
+    }
+    "${data_dir()}/events.tsv"
+}
+
+pub fn socket_path() -> str needs { std.sys.Env } {
+    // Old shells exported the v0.1 default. Never send new requests to that daemon.
+    let legacy = "/tmp/ish-${env_or("USER", "user")}.sock"
+    if std.sys.Env.var("ISH_SOCKET") is .Some(p) && p.len() > 0u64 && p != legacy {
+        return p
+    }
+    let runtime = env_or("XDG_RUNTIME_DIR", "")
+    let parent = if runtime.len() > 0u64 { "$runtime/ish" } else { "${cache_dir()}/run" }
+    "$parent/ish.sock"
+}
+
+pub fn zsh_history_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ISH_HISTFILE") is .Some(p) && p.len() > 0u64 {
+        return p
+    }
+    let hist = std.sys.Env.var("HISTFILE")
+    match hist {
+        .Some(p) => if p.len() > 0u64 { p } else { "${home_dir()}/.zsh_history" },
+        .None => "${home_dir()}/.zsh_history",
+    }
+}
